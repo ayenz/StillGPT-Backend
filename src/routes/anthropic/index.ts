@@ -4,6 +4,7 @@ import type { AppContext } from '../../context.js';
 import { type CompatTurn, compatHeaders, estimateTokens, startCompatTurn } from '../../core/compat.js';
 import type { TurnEvent } from '../../core/events.js';
 import { isFolaxModelId } from '../../core/folaxChat.js';
+import { isGeminiModelId } from '../../core/gemini.js';
 import type { ProfileName } from '../../core/profiles.js';
 import { AppError, badRequest, turnErrorStatus } from '../../errors.js';
 import { type Env, jsonBody, requireUser } from '../../http.js';
@@ -77,7 +78,7 @@ async function startTurn(ctx: AppContext, c: Context<Env>, req: MessagesRequest)
   });
 }
 
-const publicModel = (id: string) => (isFolaxModelId(id) ? id : `qoder/${id}`);
+const publicModel = (id: string) => (isFolaxModelId(id) || isGeminiModelId(id) ? id : `qoder/${id}`);
 
 async function jsonReply(c: Context<Env>, { conversation, handle }: CompatTurn, inputTokens: number) {
   const result = await handle.done;

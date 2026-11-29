@@ -4,6 +4,7 @@ import type { Logger } from '../log.js';
 import type { FolaxClient } from '../providers/folax.js';
 import { askFolax, withinMs } from './folaxFallback.js';
 import type { EnhancerInstructions } from './enhancerInstructions.js';
+import { type GeminiService, runHelperChain } from './gemini.js';
 import { type DescribedImage, describeForPrompt, fence, type ReferenceReader, type ReferenceTraits, referenceView } from './references.js';
 import type { ConversationService } from './conversations.js';
 import { type ImageSize, VIDEO_RATIOS, type VideoRatio } from './media.js';
@@ -244,6 +245,8 @@ export class PromptEnhancer {
       references?: ReferenceReader;
       /** Fallback when Qoder cannot enhance; null/absent = no fallback. */
       folax?: FolaxClient | null;
+      /** Gemini (first or as a fallback, per admin settings); null/absent = not used. */
+      gemini?: GeminiService | null;
       /** How long the Qoder turn may take before Folax is asked instead (default 15 s). */
       qoderWaitMs?: number;
     },
@@ -273,13 +276,28 @@ export class PromptEnhancer {
     const text = buildEnhancerPrompt({ kind, instructions, idea: original, purpose: req.purpose, style: req.style, imageRules, constraints });
     // an upstream failure (queue full, timeout, no credits…) must not lose the user's prompt or fail the media job:
     // Folax tries next, then the original prompt is used
-    let result = await this.viaQoder(req, text);
-    let parsed = result.stopReason === 'error' ? null : parseEnhancerReply(result.text);
-    if (!parsed) {
-      this.d.log.warn('enhancer.unusable_reply', { stopReason: result.stopReason, text: result.text.slice(0, 200) });
-      const folax = await this.viaFolax(text);
-      if (folax) [result, parsed] = [{ text: '', stopReason: 'end_turn', model: folax.model, credits: 0 }, folax.parsed];
-    }
+    // Gemini goes first or after Qoder, per admin settings
+    type Step = { model: string; credits: number; parsed: z.infer<typeof replySchema> };
+    let qoderTurn: { model: string; credits: number } | null = null;
+    const chain = await runHelperChain<Step>(this.d.gemini?.modeFor('enhancer') ?? 'off', {
+      qoder: async () => {
+        const r = await this.viaQoder(req, text);
+        qoderTurn = r;
+        const p = r.stopReason === 'error' ? null : parseEnhancerReply(r.text);
+        if (!p) this.d.log.warn('enhancer.unusable_reply', { stopReason: r.stopReason, text: r.text.slice(0, 200) });
+        return p && { model: r.model, credits: r.credits, parsed: p };
+      },
+      gemini: async () => {
+        const g = await this.d.gemini?.ask({ feature: 'enhancer', log: this.d.log, what: 'enhancer', content: [{ type: 'text', text }], parse: parseEnhancerReply, timeoutMs: 45_000, json: true });
+        return g ? { model: g.model, credits: 0, parsed: g.value } : null;
+      },
+      folax: async () => {
+        const f = await this.viaFolax(text);
+        return f ? { model: f.model, credits: 0, parsed: f.parsed } : null;
+      },
+    });
+    const parsed = chain?.value.parsed ?? null;
+    const result = chain?.value ?? qoderTurn ?? { model: req.model ?? 'enhancer', credits: 0 };
 
     const credits = result.credits + images.reduce((s, d) => s + d.credits, 0);
     const base = { original, kind, mode, references: images.map(referenceView), enhanced: !!parsed, model: result.model, credits, prompt: parsed?.prompt ?? original };

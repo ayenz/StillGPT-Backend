@@ -4,6 +4,7 @@ import { FOLAX_IMAGE_MODEL, FOLAX_VIDEO_MODEL, IMAGE_MODEL, type ModelRow, VIDEO
 import { AppError, anthropicErrorBody } from '../../errors.js';
 import type { Env } from '../../http.js';
 import { FOLAX_CHAT_MODELS, FOLAX_MODEL_PREFIX } from '../../core/folaxChat.js';
+import { GEMINI_MODEL_PREFIX } from '../../core/gemini.js';
 import { publicModelId } from './turn.js';
 
 interface ModelEntry {
@@ -14,7 +15,7 @@ interface ModelEntry {
     display_name: string;
     kind: 'alias' | 'model' | 'image' | 'video';
     /** Absent = Qoder; `stillgpt` = a virtual model StillGPT runs over many models (council). */
-    provider?: 'folax' | 'stillgpt';
+    provider?: 'folax' | 'gemini' | 'stillgpt';
     /** Folax chat models: no tools / documents, server-forced "Folax by Infinix" persona. */
     tools?: boolean;
     resolves_to?: string;
@@ -54,6 +55,16 @@ function catalog(ctx: AppContext, bootSec: number): ModelEntry[] {
             displayName: `${m.name} (via Folax)`,
             created: bootSec,
             extra: { display_name: `${m.name} (via Folax)`, kind: 'model', provider: 'folax', price_factor: 0, vision: true, efforts: null, tools: false },
+          }),
+        )
+      : []),
+    ...(ctx.gemini.chatModels
+      ? ctx.gemini.chatModelList().map(
+          (m): ModelEntry => ({
+            id: GEMINI_MODEL_PREFIX + m.id,
+            displayName: m.name,
+            created: bootSec,
+            extra: { display_name: m.name, kind: 'model', provider: 'gemini', price_factor: 0, vision: true, efforts: null, tools: false },
           }),
         )
       : []),

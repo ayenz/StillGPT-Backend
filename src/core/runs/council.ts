@@ -282,7 +282,7 @@ function selectJudges(d: CouncilDeps, input: CouncilInput): string[] {
   for (const j of input.judges ?? d.judges) {
     try {
       const r = d.models.resolve(j);
-      if (r.provider === 'virtual' || r.provider === 'folax') continue;
+      if (r.provider === 'virtual' || r.provider === 'folax' || r.provider === 'gemini') continue;
       if (!out.includes(r.model)) out.push(r.model);
     } catch {
       // unknown judge: skip

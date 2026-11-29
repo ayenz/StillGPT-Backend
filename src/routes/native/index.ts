@@ -6,6 +6,7 @@ import { conversationRoutes } from './conversations.js';
 import { faceRoutes, faceSwapAdminRoutes } from './faces.js';
 import { folaxAdminRoutes, folaxRoutes } from './folax.js';
 import { galleryAdminRoutes, galleryRoutes } from './gallery.js';
+import { geminiAdminRoutes, geminiRoutes } from './gemini.js';
 import { fileRoutes, mediaJobRoutes, promptRoutes, webhookRoutes } from './media.js';
 import { pushRoutes } from './push.js';
 import { runAdminRoutes, runRoutes } from './runs.js';
@@ -27,6 +28,7 @@ export function nativeRoutes(ctx: AppContext) {
   app.route('/', galleryAdminRoutes(ctx));
   app.route('/', faceSwapAdminRoutes(ctx));
   app.route('/', folaxAdminRoutes(ctx));
+  app.route('/', geminiAdminRoutes(ctx));
   app.route('/', runAdminRoutes(ctx));
   app.route('/', conversationRoutes(ctx));
   app.route('/', fileRoutes(ctx));
@@ -34,6 +36,7 @@ export function nativeRoutes(ctx: AppContext) {
   app.route('/', mediaJobRoutes(ctx));
   app.route('/', faceRoutes(ctx));
   app.route('/', folaxRoutes(ctx));
+  app.route('/', geminiRoutes(ctx));
   app.route('/', promptRoutes(ctx));
   app.route('/', webhookRoutes(ctx));
   app.route('/', pushRoutes(ctx));

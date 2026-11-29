@@ -10,6 +10,7 @@ import { EnhancerInstructions } from './core/enhancerInstructions.js';
 import { FaceService } from './core/faces.js';
 import { FaceSwapSettingsService } from './core/faceSwap.js';
 import { ReferenceReader } from './core/references.js';
+import { GeminiService } from './core/gemini.js';
 import { PromptVariator } from './core/variations.js';
 import { QoderHousekeeper } from './core/housekeeping.js';
 import { MediaHousekeeper } from './core/mediaHousekeeping.js';
@@ -73,6 +74,8 @@ export interface AppContext {
   titler: ConversationTitler | null;
   /** null when FOLAX_URL/FOLAX_API_KEY are unset. */
   folax: FolaxClient | null;
+  /** Gemini (Google AI Studio): settings (admin, `kv`), client and helper provider order. Always present; `configured` says whether a key exists. */
+  gemini: GeminiService;
   webhooks: WebhookService;
   /** Web Push to the PWA; `enabled` is false without VAPID keys. */
   push: PushService;
@@ -172,7 +175,10 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
         })
       : null;
   models.folaxEnabled = !!folax;
-  const turns = new TurnRunner({ db, qoder, agents, models, store, usage, conversations, bus, log: log.child({ mod: 'turns' }), sessionBudgetCredits: config.SESSION_BUDGET_CREDITS, folax });
+  const gemini = new GeminiService({ db, log: log.child({ mod: 'gemini' }), envKey: config.GEMINI_API_KEY ?? null, baseUrl: config.GEMINI_BASE_URL, fetchImpl: o.fetchImpl });
+  await gemini.load();
+  models.gemini = gemini;
+  const turns = new TurnRunner({ db, qoder, agents, models, store, usage, conversations, bus, log: log.child({ mod: 'turns' }), sessionBudgetCredits: config.SESSION_BUDGET_CREDITS, folax, gemini });
   const housekeeper = new QoderHousekeeper({
     db,
     qoder,
@@ -193,10 +199,10 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
   });
   const enhancerInstructions = new EnhancerInstructions({ db, log: log.child({ mod: 'enhancer' }) });
   await enhancerInstructions.load();
-  const references = new ReferenceReader({ conversations, turns, store, log: log.child({ mod: 'references' }), folax, qoderWaitMs: config.VISION_QODER_MS });
-  const enhancer = new PromptEnhancer({ conversations, turns, log: log.child({ mod: 'enhancer' }), instructions: enhancerInstructions, references, folax, qoderWaitMs: config.ENHANCER_QODER_MS });
-  const variator = new PromptVariator({ conversations, turns, references, log: log.child({ mod: 'variations' }), instructions: enhancerInstructions, folax, qoderWaitMs: config.VARIATIONS_QODER_MS });
-  const titler = config.AUTO_TITLE ? new ConversationTitler({ db, conversations, turns, log: log.child({ mod: 'titler' }), model: 'titler', folax, qoderWaitMs: config.AUTO_TITLE_QODER_MS }) : null;
+  const references = new ReferenceReader({ conversations, turns, store, log: log.child({ mod: 'references' }), folax, gemini, qoderWaitMs: config.VISION_QODER_MS });
+  const enhancer = new PromptEnhancer({ conversations, turns, log: log.child({ mod: 'enhancer' }), instructions: enhancerInstructions, references, folax, gemini, qoderWaitMs: config.ENHANCER_QODER_MS });
+  const variator = new PromptVariator({ conversations, turns, references, log: log.child({ mod: 'variations' }), instructions: enhancerInstructions, folax, gemini, qoderWaitMs: config.VARIATIONS_QODER_MS });
+  const titler = config.AUTO_TITLE ? new ConversationTitler({ db, conversations, turns, log: log.child({ mod: 'titler' }), model: 'titler', folax, gemini, qoderWaitMs: config.AUTO_TITLE_QODER_MS }) : null;
   const faceswap = config.FACESWAP_URL
     ? new FaceSwapClient({
         baseUrl: config.FACESWAP_URL,
@@ -315,6 +321,7 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
     variator,
     titler,
     folax,
+    gemini,
     webhooks,
     push,
     fcm,

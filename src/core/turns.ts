@@ -11,6 +11,8 @@ import { AGENT_BASE_MODEL, type AgentPool } from './agentPool.js';
 import { prepareInput, reupload } from './attachments.js';
 import type { EventBus } from './bus.js';
 import { assertFolaxContent, buildFolaxMessages, FOLAX_LIMITS, FOLAX_MODEL_PREFIX, isFolaxModelId } from './folaxChat.js';
+import { GEMINI_MODEL_PREFIX, type GeminiService, isGeminiModelId } from './gemini.js';
+import { assertGeminiContent, buildGeminiContents, GEMINI_LIMITS } from './geminiChat.js';
 import type { ConversationRow, ConversationService } from './conversations.js';
 import { type Artifact, type Credits, type StopReason, type TurnEvent, zeroCredits } from './events.js';
 import type { ModelRegistry } from './models.js';
@@ -179,6 +181,8 @@ export interface TurnRunnerDeps {
   sessionBudgetCredits?: number;
   /** Folax adapter for `folax/…` chat models; null/absent when not configured. */
   folax?: FolaxClient | null;
+  /** Gemini for `gemini/…` chat models; null/absent = none. */
+  gemini?: GeminiService | null;
 }
 
 /**
@@ -187,7 +191,7 @@ export interface TurnRunnerDeps {
  */
 export class TurnRunner {
   private readonly active = new Map<string, TurnHandle>();
-  /** Running Folax turns by conversation id, for `interrupt` (they have no Qoder session to interrupt). */
+  /** Running Folax/Gemini turns by conversation id, for `interrupt` (they have no Qoder session to interrupt). */
   private readonly folaxAborts = new Map<string, AbortController>();
   /** Running virtual-model turns by conversation id, for `interrupt`. */
   private readonly virtualAborts = new Map<string, AbortController>();
@@ -214,7 +218,7 @@ export class TurnRunner {
     await this.d.usage.assertWithinLimit(req.userId);
     const conv = await this.d.conversations.get(req.conversationId, req.userId);
     // before anything is stored: what a Folax model cannot do fails here with a clear 4xx/503
-    if (isFolaxModelId(conv.model)) this.assertFolaxTurn(conv, req);
+    if (isFolaxModelId(conv.model) || isGeminiModelId(conv.model)) this.assertFolaxTurn(conv, req);
     await this.lock(conv.id);
     try {
       const userMsg = await this.d.conversations.addMessage({ conversationId: conv.id, role: 'user', content: req.content });
@@ -277,6 +281,7 @@ export class TurnRunner {
     };
     let stopReason: StopReason = 'error';
     const folaxTurn = isFolaxModelId(conv.model);
+    const geminiTurn = isGeminiModelId(conv.model);
     const virtual = this.virtualHandler(conv.model);
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), virtual ? VIRTUAL_TURN_TIMEOUT_MS : TURN_TIMEOUT_MS);
@@ -286,6 +291,8 @@ export class TurnRunner {
         stopReason = await this.runVirtual(st, virtual, emit, timeout.signal);
       } else if (folaxTurn) {
         stopReason = await this.runFolax(st, emit, timeout.signal);
+      } else if (geminiTurn) {
+        stopReason = await this.runGemini(st, emit, timeout.signal);
       } else {
         const profileTools = (PROFILES[conv.profile as ProfileName] ?? PROFILES.chat).tools;
         const input = await prepareInput(req.content, this.d.store, this.d.qoder, req.userId, { mountImages: profileTools.length > 0 });
@@ -338,8 +345,8 @@ export class TurnRunner {
     let extra: TurnEvent[] = [];
     try {
       await this.persist(st, result);
-      // Folax turns cost no credits; `free` still counts them in the usage stats
-      await this.d.usage.record({ userId: req.userId, kind: req.kind ?? 'chat', model: st.model, conversationId: conv.id, jobId: req.jobId, credits, ...(folaxTurn ? { free: true } : {}) });
+      // Folax/Gemini turns cost no Qoder credits; `free` still counts them in the usage stats
+      await this.d.usage.record({ userId: req.userId, kind: req.kind ?? 'chat', model: st.model, conversationId: conv.id, jobId: req.jobId, credits, ...(folaxTurn || geminiTurn ? { free: true } : {}) });
       extra = (await req.beforeComplete?.(result)) ?? [];
     } catch (err) {
       log.error('turn.persist_failed', { err });
@@ -391,18 +398,25 @@ export class TurnRunner {
     }
   }
 
-  /** Chat-only, configured, not known down, and content a Folax model can take. Throws before anything is stored. */
+  /** Chat-only, configured, not known down, and content a Folax/Gemini model can take. Throws before anything is stored. */
   private assertFolaxTurn(conv: ConversationRow, req: StartTurn) {
+    const name = isGeminiModelId(conv.model) ? 'Gemini' : 'Folax';
     if (req.kind === 'image' || req.kind === 'video' || ((req.oneShot || conv.metadata?.hidden) && !req.allowFolax))
-      throw new AppError(400, 'model_not_supported', 'Folax models are only available for chat', { param: 'model' });
+      throw new AppError(400, 'model_not_supported', `${name} models are only available for chat`, { param: 'model' });
     this.assertFolaxRequest(conv.model, req.content);
   }
 
   /**
-   * The model/content part of the Folax checks, for callers that must fail before creating or updating a conversation
-   * (OpenAI/Anthropic compat). No-op for non-Folax models.
+   * The model/content part of the Folax and Gemini checks, for callers that must fail before creating or updating a
+   * conversation (OpenAI/Anthropic compat). No-op for other models.
    */
   assertFolaxRequest(model: string, content: ContentBlock[]) {
+    if (isGeminiModelId(model)) {
+      this.d.models.resolve(model); // unknown gemini/… → 400 model_not_found; switched off → 400 provider_unavailable
+      if (this.d.gemini?.client.knownDown()) throw new AppError(503, 'gemini_auth_invalid', 'Gemini is unavailable right now (API key rejected)', { provider: 'gemini' });
+      assertGeminiContent(content);
+      return;
+    }
     if (!isFolaxModelId(model)) return;
     this.d.models.resolve(model); // unknown folax/… → 400 model_not_found; not configured → 400 provider_unavailable
     if (!this.d.folax) throw new AppError(400, 'provider_unavailable', 'Folax models are not configured on this server', { param: 'model' });
@@ -459,6 +473,56 @@ export class TurnRunner {
     } finally {
       this.folaxAborts.delete(conv.id);
       // partial text (interrupt, broken stream) is kept like a Qoder turn's
+      if (text) {
+        st.texts.push(text);
+        emit({ type: 'text.completed', text });
+      }
+    }
+  }
+
+  /**
+   * One turn on a Gemini chat model (`gemini/<model>`): stateless like Folax, the context is rebuilt from our DB.
+   * `turn.started` is emitted once Google accepted the request. No fallback to another model or provider.
+   */
+  private async runGemini(st: RunState, emit: (e: TurnEvent) => void, signal: AbortSignal): Promise<StopReason> {
+    const { conv, req, handle } = st;
+    const gemini = this.d.gemini;
+    st.model = conv.model.trim().toLowerCase();
+    const interrupt = new AbortController();
+    this.folaxAborts.set(conv.id, interrupt);
+    let text = '';
+    try {
+      if (!gemini) throw new AppError(503, 'provider_unavailable', 'Gemini models are not configured on this server');
+      const res = this.d.models.resolve(conv.model);
+      st.model = res.model;
+      const profile = PROFILES.chat; // no tools on Gemini, whatever the conversation's profile
+      const recent = await this.d.db.select().from(messageRows).where(eq(messageRows.conversationId, conv.id)).orderBy(desc(messageRows.createdAt)).limit(GEMINI_LIMITS.maxMessages + 1);
+      const history = recent
+        .reverse()
+        .filter((m) => m.id !== handle.userMessageId && (m.role === 'user' || m.role === 'assistant'))
+        .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content, artifacts: m.artifacts ?? [] }));
+      const { system, contents } = await buildGeminiContents({
+        system: conv.systemPrompt ? `${profile.system}\n\n${conv.systemPrompt}` : profile.system,
+        history,
+        current: req.content,
+        preamble: req.preamble,
+        store: this.d.store,
+        userId: req.userId,
+      });
+      const stream = await gemini.client.chat({ model: res.model.slice(GEMINI_MODEL_PREFIX.length), messages: contents, system, signal: AbortSignal.any([signal, interrupt.signal]) });
+      await this.detachQoderSession(st);
+      emit({ type: 'turn.started', conversationId: conv.id, messageId: handle.messageId, model: st.model });
+      for await (const delta of stream) {
+        text += delta;
+        emit({ type: 'text.delta', text: delta });
+      }
+      if (signal.aborted) throw new AppError(504, 'turn_timeout', 'The turn took too long and was stopped');
+      return interrupt.signal.aborted ? 'interrupted' : 'end_turn';
+    } catch (err) {
+      if (interrupt.signal.aborted && !signal.aborted) return 'interrupted';
+      throw err;
+    } finally {
+      this.folaxAborts.delete(conv.id);
       if (text) {
         st.texts.push(text);
         emit({ type: 'text.completed', text });

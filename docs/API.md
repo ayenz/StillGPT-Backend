@@ -1435,6 +1435,48 @@ GET /admin/folax/status
 - `token.accepted: false` means Folax rejected the token. Every Folax feature is down until the adapter gets a new
   token; this also sends the `provider.degraded` webhook.
 
+### Gemini (Google AI Studio)
+
+Gemini runs the hidden helper steps (chat titles, ✨ Enhance, variations, reading images) and offers `gemini/<model>` chat
+models. Text only: no image generation. Settings are stored in the database and apply at once; the key can also come from
+`GEMINI_API_KEY` (a saved key wins). The key is never returned, only `key_hint`.
+
+```
+GET /admin/gemini
+→ 200 {"configured": true, "source": "db", "key_hint": "AQ.Ab8…S5zg", "enabled": true,
+       "model": "gemini-3.5-flash-lite", "vision_model": "gemini-3.5-flash-lite",
+       "features": {"titler": "first", "enhancer": "first", "variations": "first", "vision": "first"},
+       "chat_models": true,
+       "status": {"ok": true, "last_error": null, "last_error_at": null, "last_ok_at": "2026-11-29T10:00:00.000Z",
+                  "down_models": [{"model": "gemini-3.8-flash", "until": "2026-11-29T10:01:00.000Z"}]}}
+
+PUT /admin/gemini      {"api_key"?, "enabled"?, "model"?, "vision_model"?, "features"? (partial), "chat_models"?}  → same shape
+DELETE /admin/gemini/key                                       → same shape (GEMINI_API_KEY applies again, if set)
+POST /admin/gemini/test {"model"?: "gemini-3.5-flash", "prompt"?: "…"}
+→ 200 {"ok": true, "model": "gemini-3.5-flash", "ms": 1530, "reply": "…"}   (or {"ok": false, …, "error": "gemini_rate_limited: …"})
+GET /admin/gemini/models
+→ 200 {"models": [{"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash", "usable": true}, …]}
+GET /gemini/status   (any signed-in user)
+→ 200 {"configured": true, "enabled": true, "ok": true}
+```
+- `features.<step>`: `first` = Gemini, then Qoder, then Folax; `fallback` = Qoder, then Gemini, then Folax; `off` = Qoder,
+  then Folax. A Gemini reply that cannot be used (bad JSON, empty title) counts as a failure. Results made by Gemini show
+  `model: "gemini/<id>"` (enhancer, variations) and cost no credits.
+- Helper calls try `model` (or `vision_model`), then `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`,
+  `gemini-flash-lite-latest`. A model that answers `429` is skipped until Google's retry time (a day when the free tier
+  has no quota for it, "limit: 0"); a `503` moves on to the next model. A rejected key stops all Gemini calls for 10 min
+  or until a new key is saved.
+- `PUT` checks a new `api_key` with Google first: `400 gemini_key_invalid` when Google rejects it (nothing is saved).
+- `/admin/gemini/models` lists Google's text models (no image, speech, embedding, live or music models); `usable` is `true`
+  once a model answered, `false` while it is skipped, `null` when not tried yet.
+- `/gemini/status` `ok` is `null` before the first call, `false` when switched off, the key is rejected or the last call
+  failed.
+- **Chat models** (`chat_models: true` and a key): `gemini/gemini-3.5-flash`, `gemini/gemini-3.5-flash-lite`,
+  `gemini/gemini-3.1-flash-lite`, `gemini/gemini-3.8-flash` (plus `model`/`vision_model` when different) appear in
+  `GET /models` with `provider: "gemini"`. Text and images in (JPEG/PNG/WebP/HEIC, up to 10), text out, no tools or
+  documents, also on the OpenAI/Anthropic endpoints. There is no fallback for chat: errors such as
+  `gemini_rate_limited` (429), `gemini_unavailable` / `gemini_auth_invalid` (503) or `gemini_timeout` (504) end the turn.
+
 ### Qoder credits
 
 Remaining credits and per-request credit history of the Qoder account. Qoder exposes these only on its web dashboard API, which

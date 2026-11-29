@@ -4,6 +4,7 @@ import { type ContentBlock, conversations } from '../db/schema.js';
 import type { Logger } from '../log.js';
 import type { FolaxClient } from '../providers/folax.js';
 import type { ConversationService } from './conversations.js';
+import { type GeminiService, runHelperChain } from './gemini.js';
 import type { TurnRunner } from './turns.js';
 
 const TITLE_MAX = 80;
@@ -62,8 +63,9 @@ const FOLAX_TIMEOUT_MS = 30_000;
 /**
  * Auto-names conversations from their first message (ChatGPT style). Runs one short turn with the `titler` model alias
  * on a hidden one-shot conversation, in parallel with the real reply. When Qoder fails or has not answered within
- * `qoderWaitMs`, Folax (`folax/gemini`, stateless, free) names it instead, if configured and not known down. Never
- * overwrites a title the user set.
+ * `qoderWaitMs`, Folax (`folax/gemini`, stateless, free) names it instead, if configured and not known down. Gemini
+ * (Google AI Studio) goes first or between the two, per admin settings (`features.titler`). Never overwrites a title the
+ * user set.
  */
 export class ConversationTitler {
   constructor(
@@ -74,6 +76,8 @@ export class ConversationTitler {
       log: Logger;
       model: string;
       folax?: FolaxClient | null;
+      /** Gemini (first or as a fallback, per admin settings); null/absent = not used. */
+      gemini?: GeminiService | null;
       /** How long the Qoder turn may take before Folax is asked instead. */
       qoderWaitMs: number;
     },
@@ -84,8 +88,13 @@ export class ConversationTitler {
     try {
       const source = titleSource(content);
       if (!source) return null;
-      const title = (await this.viaQoder(conversationId, userId, source)) ?? (await this.viaFolax(conversationId, source));
-      if (!title) return null;
+      const r = await runHelperChain(this.d.gemini?.modeFor('titler') ?? 'off', {
+        qoder: () => this.viaQoder(conversationId, userId, source),
+        gemini: () => this.viaGemini(source),
+        folax: () => this.viaFolax(conversationId, source),
+      });
+      if (!r) return null;
+      const title = r.value;
       const rows = await this.d.db
         .update(conversations)
         .set({ title, metadata: sql`coalesce(${conversations.metadata}, '{}'::jsonb) || '{"title_source":"auto"}'::jsonb` })
@@ -128,6 +137,12 @@ export class ConversationTitler {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** The title from Gemini, or null (not configured, failed or unusable). Logs `titler.gemini`. */
+  private async viaGemini(source: string): Promise<string | null> {
+    const r = await this.d.gemini?.ask({ feature: 'titler', log: this.d.log, what: 'titler', content: [{ type: 'text', text: instructions(source) }], parse: cleanTitle, timeoutMs: 20_000 });
+    return r?.value ?? null;
   }
 
   /** The title from Folax, or null (not configured, known down, failed or unusable). */

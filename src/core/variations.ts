@@ -8,6 +8,7 @@ import type { EnhancerInstructions } from './enhancerInstructions.js';
 import { clip, type DescribedImage, describeForPrompt, fence, firstJsonObject, type ReferenceReader, type ReferenceTraits, referenceView } from './references.js';
 import type { FolaxClient } from '../providers/folax.js';
 import { askFolax, withinMs } from './folaxFallback.js';
+import { type GeminiService, runHelperChain } from './gemini.js';
 import type { TurnRunner } from './turns.js';
 
 /** Folax models for the fallback: gemini wrote all 9 of 9 variations in ~8 s (2026-11-23, real prod prompts), chatgpt ~28 s. */
@@ -220,6 +221,8 @@ export class PromptVariator {
       instructions?: EnhancerInstructions;
       /** Fallback when Qoder cannot write the variations; null/absent = no fallback. */
       folax?: FolaxClient | null;
+      /** Gemini (first or as a fallback, per admin settings); null/absent = not used. */
+      gemini?: GeminiService | null;
       /** How long the Qoder turn may take before Folax is asked instead (default 75 s; it takes ~38 s, at most ~72 s). */
       qoderWaitMs?: number;
     },
@@ -254,24 +257,29 @@ export class PromptVariator {
     const userPrompt = v.vary === undefined ? v.userPrompt : undefined;
     const text = buildVariationPrompt({ instructions, kind: v.kind, prompt: v.prompt, vary, keep, firstFrame, edits, references, avoid: v.avoid, n: v.n, userPrompt });
     const parse = (reply: string) => parseVariations(reply, { original: v.prompt, avoid: v.avoid, n: v.n });
-    let turn = await this.oneShot(v.userId, v.model ?? 'enhancer', [{ type: 'text', text }]);
-    let variations = turn.ok ? parse(turn.text) : [];
-    if (!variations.length) {
-      this.d.log.warn('variations.unusable_reply', { text: turn.text.slice(0, 200) });
-      // Qoder down, out of credits, slow or unusable: Folax writes them (free)
-      const folax = await askFolax({
-        folax: this.d.folax,
-        log: this.d.log,
-        what: 'variations',
-        models: FOLAX_VARIATION_MODELS,
-        content: [{ type: 'text', text }],
-        parse: (reply) => {
-          const r = parse(reply);
-          return r.length ? r : null;
-        },
-      });
-      if (folax) [turn, variations] = [{ ok: true, text: '', model: folax.model, credits: 0 }, folax.value];
-    }
+    const usable = (reply: string) => {
+      const r = parse(reply);
+      return r.length ? r : null;
+    };
+    type Step = { model: string; credits: number; variations: Variation[] };
+    // Gemini goes first or after Qoder, per admin settings; Qoder down, out of credits, slow or unusable: Folax (free)
+    const chain = await runHelperChain<Step>(this.d.gemini?.modeFor('variations') ?? 'off', {
+      qoder: async () => {
+        const turn = await this.oneShot(v.userId, v.model ?? 'enhancer', [{ type: 'text', text }]);
+        const out = turn.ok ? usable(turn.text) : null;
+        if (!out) this.d.log.warn('variations.unusable_reply', { text: turn.text.slice(0, 200) });
+        return out && { model: turn.model, credits: turn.credits, variations: out };
+      },
+      gemini: async () => {
+        const g = await this.d.gemini?.ask({ feature: 'variations', log: this.d.log, what: 'variations', content: [{ type: 'text', text }], parse: usable, timeoutMs: 75_000, json: true });
+        return g ? { model: g.model, credits: 0, variations: g.value } : null;
+      },
+      folax: async () => {
+        const f = await askFolax({ folax: this.d.folax, log: this.d.log, what: 'variations', models: FOLAX_VARIATION_MODELS, content: [{ type: 'text', text }], parse: usable });
+        return f ? { model: f.model, credits: 0, variations: f.value } : null;
+      },
+    });
+    const variations = chain?.value.variations ?? [];
     if (!variations.length) throw new AppError(502, 'variation_failed', 'The model did not return usable variations; try again');
     return {
       original: v.prompt,
@@ -280,8 +288,8 @@ export class PromptVariator {
       vary,
       keep,
       references: described.map(referenceView),
-      model: turn.model,
-      credits: turn.credits + described.reduce((s, d) => s + d.credits, 0),
+      model: chain!.value.model,
+      credits: chain!.value.credits + described.reduce((s, d) => s + d.credits, 0),
     };
   }
 

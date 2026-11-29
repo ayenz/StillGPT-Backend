@@ -6,6 +6,7 @@ import type { Logger } from '../log.js';
 import type { QoderClient } from '../qoder/client.js';
 import type { QoderModel } from '../qoder/types.js';
 import { FOLAX_MODEL_PREFIX, folaxModelName, isFolaxModelId } from './folaxChat.js';
+import { GEMINI_MODEL_PREFIX, type GeminiService, isGeminiModelId } from './gemini.js';
 
 export type ModelRow = typeof models.$inferSelect;
 
@@ -20,8 +21,11 @@ export interface Resolution {
   requested: string;
   /** Set when we could not honour the request and picked another model. */
   fallbackReason?: string;
-  /** `folax` for `folax/<model>` ids (Folax adapter chat), `virtual` for StillGPT's own chat models; absent = Qoder. */
-  provider?: 'folax' | 'virtual';
+  /**
+   * `folax` for `folax/<model>` ids (Folax adapter chat), `gemini` for `gemini/<model>` (Google AI Studio), `virtual`
+   * for StillGPT's own chat models; absent = Qoder.
+   */
+  provider?: 'folax' | 'gemini' | 'virtual';
 }
 
 /**
@@ -59,6 +63,8 @@ export class ModelRegistry {
   onChange: (changes: ModelChange[]) => void = () => {};
   /** Folax chat models (`folax/…`) can be used: the Folax adapter is configured. */
   folaxEnabled = false;
+  /** Gemini chat models (`gemini/…`): usable while its settings allow chat models. */
+  gemini: GeminiService | null = null;
 
   constructor(
     private readonly db: DB,
@@ -148,6 +154,11 @@ export class ModelRegistry {
       const name = folaxModelName(raw);
       if (!this.folaxEnabled) throw new AppError(400, 'provider_unavailable', 'Folax models are not configured on this server', { param: 'model' });
       return { model: FOLAX_MODEL_PREFIX + name, requested: raw, provider: 'folax' };
+    }
+    if (isGeminiModelId(raw)) {
+      const g = this.gemini;
+      if (!g?.chatModels) throw new AppError(400, 'provider_unavailable', 'Gemini models are not enabled on this server', { param: 'model' });
+      return { model: GEMINI_MODEL_PREFIX + g.chatModelName(raw), requested: raw, provider: 'gemini' };
     }
     if (isVirtualModelId(raw)) return { model: raw.toLowerCase(), requested: raw, provider: 'virtual' };
     const id = raw.replace(/^qoder\//, '');

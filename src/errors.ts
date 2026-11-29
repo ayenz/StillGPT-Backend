@@ -27,19 +27,27 @@ export const conflict = (message: string, code = 'conflict') => new AppError(409
 
 /**
  * HTTP status for a failed turn's error code on the compat (OpenAI/Anthropic) endpoints. Every Qoder failure stays 502
- * as before; only the optional Folax provider's codes keep their meaning: busy → 429, down → 503, too slow → 504.
+ * as before; only the optional Folax/Gemini providers' codes keep their meaning: busy → 429, down → 503, too slow → 504.
  */
 export function turnErrorStatus(code: string | undefined): number {
   switch (code) {
     case 'provider_busy':
+    case 'gemini_rate_limited':
       return 429;
     case 'provider_unavailable':
+    case 'gemini_unavailable':
+    case 'gemini_auth_invalid':
+    case 'gemini_not_configured':
       return 503;
     case 'folax_timeout':
+    case 'gemini_timeout':
       return 504;
     case 'model_not_found':
     case 'invalid_image':
+    case 'gemini_model_not_found':
+    case 'gemini_bad_request':
       return 400;
+    case 'gemini_blocked':
     case 'content_rejected':
     case 'image_rejected':
     case 'unsupported_request':

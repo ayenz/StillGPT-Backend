@@ -9,6 +9,7 @@ import type { ConversationService } from './conversations.js';
 import type { MediaStore, StoredFile } from './storage.js';
 import type { FolaxClient } from '../providers/folax.js';
 import { askFolax, withinMs } from './folaxFallback.js';
+import { type GeminiService, runHelperChain } from './gemini.js';
 import type { TurnRunner } from './turns.js';
 
 /** Attributes a vision model reads from an image; cached on the file row (`files.traits`). */
@@ -112,6 +113,8 @@ export class ReferenceReader {
       visionModel?: string;
       /** Reads the image when Qoder cannot (down, out of credits, slow, unusable reply); null/absent = no fallback. */
       folax?: FolaxClient | null;
+      /** Gemini reads images first or as a fallback, per admin settings; null/absent = not used. */
+      gemini?: GeminiService | null;
       /** How long the Qoder vision turn may take before Folax is asked instead (default 20 s; it takes ~3 s, at most ~18 s). */
       qoderWaitMs?: number;
     },
@@ -206,7 +209,8 @@ export class ReferenceReader {
 
   /**
    * Reads an image with the Qoder vision turn; when that fails, takes over `qoderWaitMs` or gives nothing `parse` can
-   * use, Folax's vision model reads it instead (free). `value` is null when neither could.
+   * use, Folax's vision model reads it instead (free). Gemini goes before Qoder (`first`) or before Folax (`fallback`),
+   * per admin settings. `value` is null when none could; `credits` are the Qoder turn's.
    */
   private async read<T>(
     userId: string,
@@ -214,13 +218,22 @@ export class ReferenceReader {
     parse: (text: string) => T | null,
     o: { fileId: string; jobId?: string; purpose?: string },
   ): Promise<{ value: T | null; credits: number }> {
-    const turn = await this.oneShot(userId, this.d.visionModel ?? 'vision', content, o);
-    const value = turn.ok ? parse(turn.text) : null;
-    if (value) return { value, credits: turn.credits };
-    this.d.log.warn('references.describe_unusable', { fileId: o.fileId, purpose: o.purpose, text: turn.text.slice(0, 200) });
-    // every Folax model reads images with the same vision model: one is enough
-    const folax = await askFolax({ folax: this.d.folax, log: this.d.log, what: 'references', models: ['gemini'], content, store: this.d.store, userId, parse });
-    return { value: folax?.value ?? null, credits: turn.credits };
+    let credits = 0;
+    const r = await runHelperChain<T>(this.d.gemini?.modeFor('vision') ?? 'off', {
+      qoder: async () => {
+        const turn = await this.oneShot(userId, this.d.visionModel ?? 'vision', content, o);
+        credits = turn.credits;
+        const value = turn.ok ? parse(turn.text) : null;
+        if (!value) this.d.log.warn('references.describe_unusable', { fileId: o.fileId, purpose: o.purpose, text: turn.text.slice(0, 200) });
+        return value;
+      },
+      gemini: async () =>
+        (await this.d.gemini?.ask({ feature: 'vision', log: this.d.log, what: 'references', content, parse, store: this.d.store, userId, timeoutMs: 30_000, json: true }))?.value ?? null,
+      // every Folax model reads images with the same vision model: one is enough
+      folax: async () =>
+        (await askFolax({ folax: this.d.folax, log: this.d.log, what: 'references', models: ['gemini'], content, store: this.d.store, userId, parse }))?.value ?? null,
+    });
+    return { value: r?.value ?? null, credits };
   }
 
   /** The Qoder turn; `ok: false` when it failed or took over `qoderWaitMs` (then it is interrupted). */
