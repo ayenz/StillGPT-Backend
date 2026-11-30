@@ -77,6 +77,10 @@ export interface HeadCompositeOptions {
   head_mask?: { up?: number; side?: number; down?: number; feather?: number };
   output_format?: 'jpeg' | 'png';
   jpeg_quality?: number;
+  /** `oval`: the swapper only replaces brows to chin (fringe and side hair keep the candidate's detail). Default `box`. */
+  swap_mask?: 'box' | 'oval';
+  /** Enlarge the original (Lanczos) to the candidate's scale before compositing, so the head is not shrunk. */
+  upscale_original?: boolean;
 }
 
 export interface HeadCompositeResult extends FaceSwapImage {
@@ -159,6 +163,12 @@ export class FaceSwapClient {
    * identity of `sources` into it, keeps the candidate's eyes, blends the head into the original and measures it.
    * Same GPU-first / CPU-fallback policy as `swap`.
    */
+  /** ArcFace similarity of the main face in two images (CPU sidecar); null when either has no face. */
+  async faceSimilarity(a: Buffer, b: Buffer): Promise<number | null> {
+    const r = await this.call<{ similarity: number | null }>('/v1/face-similarity', { a: b64(a), b: b64(b) });
+    return typeof r.similarity === 'number' ? r.similarity : null;
+  }
+
   async headComposite(original: Buffer, generated: Buffer, sources: Buffer[], options: HeadCompositeOptions = {}): Promise<HeadCompositeResult> {
     const { body: r, backend } = await this.gpuFirst<HeadCompositeResponse>('/v1/head-composite', {
       original: b64(original),

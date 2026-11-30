@@ -9,7 +9,7 @@ import { newId } from '../ids.js';
 import type { Logger } from '../log.js';
 import { type FaceBox, type FaceSwapClient, PATCH_MISALIGNED, type PasteAlignment, type SwapperOptions } from '../providers/faceswap.js';
 import type { BytePlusService } from './byteplus.js';
-import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, type SeedreamFamily, seedreamOutputSize } from '../providers/byteplus.js';
+import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, SEEDREAM_SPECS, type SeedreamFamily, seedreamOutputSize } from '../providers/byteplus.js';
 import { FOLAX_PROMPT_MAX, type FolaxClient, type FolaxEditMode, type FolaxVideoJob, folaxError, toFolaxRatio } from '../providers/folax.js';
 import { UPSCALE_MAX_PIXELS, UPSCALE_MODES, UPSCALE_SCALES, type UpscaleBackend, type UpscaleClient, type UpscaleMode, type UpscaleScale } from '../providers/upscale.js';
 import type { QoderClient } from '../qoder/client.js';
@@ -136,14 +136,33 @@ export interface UpscaleRequest {
   scale?: UpscaleScale;
   /** Default `natural`. */
   mode?: UpscaleMode;
+  /** `seedream`: BytePlus redraws the photo at its largest resolution (sharper; small details may change). Default `esrgan`. */
+  engine?: UpscaleEngine;
   callbackUrl?: string;
 }
+
+export const UPSCALE_ENGINES = ['esrgan', 'seedream'] as const;
+export type UpscaleEngine = (typeof UPSCALE_ENGINES)[number];
+/** A Seedream upscale whose face similarity to the source is below this is flagged `face_changed` (a plain resize scores ~0.99). */
+export const SEEDREAM_UPSCALE_FACE_MIN = 0.93;
+const SEEDREAM_UPSCALE_PROMPT =
+  'Upscale and restore this exact photo to high resolution. Keep everything identical: the same person, face, identity, expression, ' +
+  'hair, clothes, pose, background, colours, lighting and framing. Do not add, remove or change anything; only increase sharpness and fine detail.';
 
 /** `request.upscale` of an upscale job; the optional fields are filled in when it finishes. */
 export interface UpscaleJobInfo {
   source_file_id: string;
+  /** Missing = `esrgan`. */
+  engine?: UpscaleEngine;
+  /** `esrgan` only (kept on `seedream` jobs for older clients). */
   scale: UpscaleScale;
   mode: UpscaleMode;
+  /** `seedream`: the BytePlus model, its resolution and the output size it was asked for. */
+  seedream?: { model_id: string; label: string; family: SeedreamFamily; resolution: BytePlusResolution; output_size: string | null };
+  /** `seedream`: ArcFace similarity of the main face before vs after (null: no face or not measurable). */
+  face_similarity?: number | null;
+  /** `seedream`: face_similarity is below SEEDREAM_UPSCALE_FACE_MIN, so the face may look different. */
+  face_changed?: boolean;
   backend?: UpscaleBackend;
   pipeline?: string;
   device?: string;
@@ -171,6 +190,8 @@ export interface FaceSwapRequest {
   engine?: FaceSwapEngine;
   /** Who does the AI edit; default: the admin setting `editor`. */
   editor?: FaceSwapEditor;
+  /** `head_swap` + `editor: byteplus` only: the Seedream image is the result as is (no swapper lock, no composite). */
+  direct?: boolean;
   /** `head_swap`: every successful candidate becomes an output (best first), not only the best. */
   allCandidates?: boolean;
   /** 1–MAX_FACE_SWAP_BATCH, default 1; always 1 for `swapper` (deterministic). */
@@ -219,7 +240,9 @@ export interface FaceSwapJobInfo {
   /** `head_swap`: the face's portrait at creation (an extra identity source for the sidecar). */
   portrait_file_id?: string;
   /** `head_swap`: settings snapshot (candidate templates + references, describe prompt, eye_keep; swapper → `options`). */
-  head_swap?: { candidates: HeadSwapCandidateSpec[]; describe_prompt: string; eye_keep: boolean };
+  head_swap?: { candidates: HeadSwapCandidateSpec[]; describe_prompt: string; eye_keep: boolean; sharp_composite?: boolean };
+  /** `head_swap` + `editor: byteplus`: one Seedream image per result is the output as is (no swapper, no composite). */
+  direct?: boolean;
   /** `head_swap`: all successful candidates are outputs (best first) instead of only the best. */
   all_candidates?: boolean;
   /** `head_swap`: the target's description (null: the describe step failed; missing: not described yet). */
@@ -545,6 +568,7 @@ const upscaleSchema = z.object({
   fileId: z.string().min(1),
   scale: z.union(UPSCALE_SCALES.map((n) => z.literal(n))).default(4),
   mode: z.enum(UPSCALE_MODES).default('natural'),
+  engine: z.enum(UPSCALE_ENGINES).default('esrgan'),
   callbackUrl: z.url({ protocol: /^https?$/ }).optional(),
 });
 
@@ -674,6 +698,7 @@ export class MediaService {
    */
   async upscale(req: UpscaleRequest): Promise<MediaJobView> {
     const v = validate(upscaleSchema, req);
+    if (v.engine === 'seedream') return this.seedreamUpscale(v);
     if (!this.d.upscaler) throw new AppError(503, 'upscale_unavailable', 'Upscaling is not configured');
     const [input] = await this.loadInputs(v.userId, [v.fileId]);
     // unreadable here: let the sidecar judge it (BAD_IMAGE fails the job)
@@ -687,6 +712,42 @@ export class MediaService {
     const info: UpscaleJobInfo = { source_file_id: v.fileId, scale: v.scale, mode: v.mode };
     const request = {
       prompt: `Upscale ${v.scale}x (${v.mode === 'sharp' ? 'Sharp' : 'Natural'})`,
+      enhance: false,
+      input_file_ids: [v.fileId],
+      provider: 'upscale',
+      provider_used: 'upscale',
+      upscale: info,
+    };
+    const job = await this.insertJob(v.userId, 'image', request, v.callbackUrl);
+    void this.run(job);
+    return this.view(job);
+  }
+
+  /**
+   * AI upscale on Seedream (BytePlus default model, its largest resolution, the source's aspect ratio). Billed by
+   * BytePlus; usage recorded, no credits. The face is compared before vs after when it finishes.
+   */
+  private async seedreamUpscale(v: z.infer<typeof upscaleSchema>): Promise<MediaJobView> {
+    if (!this.d.byteplus?.available) throw badRequest('Seedream upscaling needs a BytePlus model (Admin → BytePlus)', 'provider_unavailable', { param: 'engine' });
+    const m = this.d.byteplus.resolve();
+    const [input] = await this.loadInputs(v.userId, [v.fileId]);
+    const { width, height } = await imageSizeOf(this.d.store.pathOf(input!.file));
+    const resolution = m.spec.resolutions[m.spec.resolutions.length - 1]!;
+    const info: UpscaleJobInfo = {
+      source_file_id: v.fileId,
+      engine: 'seedream',
+      scale: v.scale,
+      mode: v.mode,
+      seedream: {
+        model_id: m.id,
+        label: m.label,
+        family: m.family,
+        resolution,
+        output_size: seedreamOutputSize(m.family, resolution, width && height ? `${width}x${height}` : '1024x1024'),
+      },
+    };
+    const request = {
+      prompt: `AI upscale (${m.label})`,
       enhance: false,
       input_file_ids: [v.fileId],
       provider: 'upscale',
@@ -736,6 +797,9 @@ export class MediaService {
     if (!(await settingsService.available(engine, { recheck: true })))
       throw badRequest(`The face swap engine ${engine} is not available right now`, 'engine_unavailable', { param: 'engine' });
     const n = engine === 'swapper' ? 1 : requested;
+    const direct = req.direct === true;
+    if (direct && (engine !== 'head_swap' || (req.editor ?? settings.editor) !== 'byteplus'))
+      throw badRequest('direct needs engine head_swap with editor byteplus', 'validation_error', { param: 'direct' });
     // Seedream instead of Qoder for the photo edit; the model and resolution are fixed for the whole batch
     let editor: Pick<FaceSwapJobInfo, 'editor' | 'byteplus'> = {};
     if ((req.editor ?? settings.editor) === 'byteplus' && engine !== 'swapper') {
@@ -770,10 +834,12 @@ export class MediaService {
     if (engine === 'head_swap') {
       const hs = settings.head_swap;
       const portrait = req.face.portraitFileId ?? null;
-      const combo = portrait && req.face.combo && hs.candidates.some((c) => c.reference === 'combo') ? await req.face.combo() : null;
+      // direct (Seedream as is): one Seedream image per result, from the first template
+      const specs = direct ? hs.candidates.slice(0, 1) : hs.candidates;
+      const combo = portrait && req.face.combo && specs.some((c) => c.reference === 'combo') ? await req.face.combo() : null;
       const refOf = (r: HeadSwapReference): { used: HeadSwapReference; id: string } =>
         r === 'portrait' && portrait ? { used: 'portrait', id: portrait } : r === 'combo' && combo ? { used: 'combo', id: combo } : { used: 'primary', id: req.face.fileId };
-      const candidates = hs.candidates.map((c, i): HeadSwapCandidate => {
+      const candidates = specs.map((c, i): HeadSwapCandidate => {
         const ref = refOf(c.reference);
         return { template_index: i, reference: c.reference, reference_used: ref.used, reference_file_id: ref.id };
       });
@@ -781,7 +847,8 @@ export class MediaService {
       const headInfo: FaceSwapJobInfo = {
         ...info,
         ...(portrait ? { portrait_file_id: portrait } : {}),
-        head_swap: { candidates: hs.candidates, describe_prompt: hs.describe_prompt, eye_keep: hs.eye_keep },
+        head_swap: { candidates: specs, describe_prompt: hs.describe_prompt, eye_keep: hs.eye_keep, sharp_composite: hs.sharp_composite },
+        ...(direct ? { direct: true } : {}),
         ...(req.allCandidates ? { all_candidates: true } : {}),
         candidates,
       };
@@ -1320,7 +1387,8 @@ export class MediaService {
     try {
       if (this.stopped) throw new ServerStopping();
       await c.markSent();
-      const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images });
+      // JPEG where the family lets us choose: Seedream 5.x answers ~5 MB PNGs otherwise
+      const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images, ...(SEEDREAM_SPECS[model.family].outputFormat ? { outputFormat: 'jpeg' as const } : {}) });
       const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: r.filename, mimeType: r.mimeType, bytes: r.bytes, jobId: job.id });
       const usageModel = `byteplus:${model.family}@${c.resolution}${c.usageTag ? `:${c.usageTag}` : ''}`;
       await this.d.usage.record({ userId: job.userId, kind: 'image', model: usageModel, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
@@ -1468,8 +1536,9 @@ export class MediaService {
 
   /** Upscale on the sidecar (GPU, else CPU); the JPEG is the only output, `request.upscale` gets what ran. Free. */
   private async runUpscale(job: MediaJob): Promise<Outcome> {
-    if (!this.d.upscaler) throw new AppError(503, 'upscale_unavailable', 'Upscaling is not configured');
     const info = upscaleOf(job)!;
+    if (info.engine === 'seedream') return this.runSeedreamUpscale(job, info);
+    if (!this.d.upscaler) throw new AppError(503, 'upscale_unavailable', 'Upscaling is not configured');
     const [source] = await this.loadInputs(job.userId, [info.source_file_id]);
     const r = await this.d.upscaler.upscale(await this.d.store.read(source!.file), { scale: info.scale, mode: info.mode });
     const file = await this.d.store.save({
@@ -1493,6 +1562,44 @@ export class MediaService {
     await this.d.db.update(mediaJobs).set({ request: { ...job.request, upscale: done } }).where(eq(mediaJobs.id, job.id));
     await this.d.usage.record({ userId: job.userId, kind: 'image', model: 'upscale', jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
     return { fileIds: [file.id], credits: 0, error: null };
+  }
+
+  /** One Seedream call (guarded against paying twice), then the face similarity of source vs result (never fails the job). */
+  private async runSeedreamUpscale(job: MediaJob, info: UpscaleJobInfo): Promise<Outcome> {
+    const sd = info.seedream!;
+    const flag = 'byteplus_sent_upscale';
+    const [row] = await this.d.db.select({ request: mediaJobs.request }).from(mediaJobs).where(eq(mediaJobs.id, job.id));
+    const outcome = await this.byteplusCall(job, {
+      modelId: sd.model_id,
+      resolution: sd.resolution,
+      size: sd.output_size ?? sd.resolution,
+      prompt: SEEDREAM_UPSCALE_PROMPT,
+      inputIds: [info.source_file_id],
+      sent: !!row?.request[flag],
+      markSent: () => this.mergeRequest(job.id, { [flag]: new Date().toISOString() }),
+      usageTag: 'upscale',
+    });
+    const fileId = outcome.fileIds[0];
+    if (!fileId) return outcome;
+    let similarity: number | null = null;
+    try {
+      if (this.d.faceswap) {
+        const [source] = await this.loadInputs(job.userId, [info.source_file_id]);
+        const result = await this.d.store.get(fileId, job.userId);
+        similarity = await this.d.faceswap.faceSimilarity(await this.d.store.read(source!.file), await this.d.store.read(result));
+      }
+    } catch (err) {
+      this.d.log.warn('media.upscale_similarity_failed', { jobId: job.id, err: toAppError(err).message });
+    }
+    const [w, h] = (sd.output_size ?? '').split('x').map(Number);
+    const done: UpscaleJobInfo = {
+      ...info,
+      ...(w && h ? { width: w, height: h } : {}),
+      face_similarity: similarity,
+      face_changed: similarity !== null && similarity < SEEDREAM_UPSCALE_FACE_MIN,
+    };
+    await this.mergeRequest(job.id, { upscale: done });
+    return outcome;
   }
 
   // ── face swap engines ───────────────────────────────────────────────────
@@ -1750,9 +1857,18 @@ export class MediaService {
       }
       cand = { ...cand, ...(await this.patchCandidate(job.id, i, { credits: outcome.credits, file_id: raw.id })) };
     }
+    if (x.fs.direct) {
+      // Seedream as is: the raw image is the result (cost 0: nothing to choose between)
+      await this.patchCandidate(job.id, i, { composite_file_id: cand.file_id!, cost: 0 });
+      return;
+    }
     try {
       const raw = await this.d.store.get(cand.file_id!, job.userId);
-      const r = await this.d.faceswap!.headComposite(x.original, await this.d.store.read(raw), x.sources, { swapper: x.fs.options, eye_keep: x.hs.eye_keep });
+      const r = await this.d.faceswap!.headComposite(x.original, await this.d.store.read(raw), x.sources, {
+        swapper: x.fs.options,
+        eye_keep: x.hs.eye_keep,
+        ...(x.hs.sharp_composite ? { swap_mask: 'oval' as const, upscale_original: true } : {}),
+      });
       this.d.log.info('faceswap.head_composite', { jobId: job.id, candidate: i, backend: r.backend, features: r.features, timings_ms: r.timingsMs });
       const file = await this.d.store.save({
         userId: job.userId,

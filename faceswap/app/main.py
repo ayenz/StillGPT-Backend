@@ -1,4 +1,4 @@
-"""FastAPI app: /health/ready, /v1/swap, /v1/head-composite, /v1/face-crop, /v1/face-paste, /v1/upscale (see faceswap/README.md)."""
+"""FastAPI app: /health/ready, /v1/swap, /v1/head-composite, /v1/face-similarity, /v1/face-crop, /v1/face-paste, /v1/upscale (see faceswap/README.md)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import gpugate, headswap, imaging, upscale
-from .engine import estimate_alignment, pick_face
+from .engine import estimate_alignment, oval_swap_mask, pick_face
 from .logs import setup_logging
 
 VERSION = "1.5.0"
@@ -305,6 +305,10 @@ class HeadMaskOptions(BaseModel):
 class HeadCompositeOptions(BaseModel):
     model_config = ConfigDict(extra="ignore")
     swapper: HeadSwapperOptions = Field(default_factory=HeadSwapperOptions)
+    # "oval": the swapper only replaces brows to chin, so fringe/side hair keep the generated image's detail
+    swap_mask: Literal["box", "oval"] = "box"
+    # enlarge the original (Lanczos) to the generated image's scale first, so the head is not shrunk to a small target
+    upscale_original: bool = False
     eye_keep: bool = True
     color_match: bool = True
     head_mask: HeadMaskOptions = Field(default_factory=HeadMaskOptions)
@@ -317,6 +321,13 @@ class HeadCompositeRequest(BaseModel):
     generated: str = Field(min_length=1)
     sources: list[str] = Field(min_length=1, max_length=9)
     options: HeadCompositeOptions = Field(default_factory=HeadCompositeOptions)
+
+
+class SimilarityRequest(BaseModel):
+    """Two images of (supposedly) the same person: e.g. a photo and its AI upscale."""
+
+    a: str = Field(min_length=1)
+    b: str = Field(min_length=1)
 
 
 class CropRequest(BaseModel):
@@ -424,6 +435,8 @@ def head_prepare(eng, req: HeadCompositeRequest) -> dict:
     orig = imaging.decode_image(req.original)
     gen = imaging.decode_image(req.generated)
     sources = [imaging.decode_image(s) for s in req.sources]
+    if req.options.upscale_original:
+        orig = _enlarge_to(orig, gen)
     timings["decode"] = _ms(t)
 
     t = time.perf_counter()
@@ -446,6 +459,22 @@ def head_prepare(eng, req: HeadCompositeRequest) -> dict:
             "M": M, "align": info, "features": feats}
 
 
+ENLARGE_MAX_PIXELS = 16_000_000
+
+
+def _enlarge_to(orig: imaging.Decoded, gen: imaging.Decoded) -> imaging.Decoded:
+    """The original scaled up (never down) so its long side matches the generated image's, capped at MAX_PIXELS."""
+    oh, ow = orig.bgr.shape[:2]
+    gh, gw = gen.bgr.shape[:2]
+    s = min(max(gh, gw) / max(oh, ow), (ENLARGE_MAX_PIXELS / (oh * ow)) ** 0.5)
+    if s <= 1.05:
+        return orig
+    size = (round(ow * s), round(oh * s))
+    bgr = cv2.resize(orig.bgr, size, interpolation=cv2.INTER_LANCZOS4)
+    alpha = cv2.resize(orig.alpha, size, interpolation=cv2.INTER_LINEAR) if orig.alpha is not None else None
+    return imaging.Decoded(bgr=bgr, alpha=alpha, raw=orig.raw, format=orig.format)
+
+
 def head_swap_composite(eng, req: HeadCompositeRequest, ctx: dict) -> dict:
     """Swapper on the generated image (identity from sources), eyes back from the generated image, warp + head blend
     onto the original, identity of the result."""
@@ -466,7 +495,8 @@ def head_swap_composite(eng, req: HeadCompositeRequest, ctx: dict) -> dict:
         timings["identity"] = _ms(t)
 
         t = time.perf_counter()
-        swapped = eng.swapper.swap(gen, gf, latent)
+        mask = oval_swap_mask(eng.swapper.size) if o.swap_mask == "oval" else None
+        swapped = eng.swapper.swap(gen, gf, latent, mask)
         timings["swap"] = _ms(t)
         if restore:
             t = time.perf_counter()
@@ -521,6 +551,24 @@ def head_finish(req: HeadCompositeRequest, ctx: dict) -> dict:
         "device": ctx["device"],
         "timings_ms": timings,
     }
+
+
+def do_similarity(eng, req: SimilarityRequest) -> dict:
+    """ArcFace cosine similarity of the main face in a and in b (1.0 = same face; ~0.99 for a plain resize).
+    similarity is null when either image has no face."""
+    t = time.perf_counter()
+    out: dict = {"similarity": None}
+    embs = []
+    for key, data in (("a", req.a), ("b", req.b)):
+        img = imaging.decode_image(data).bgr
+        face = headswap.main_face(eng.detector, img)
+        out[f"face_{key}"] = face is not None
+        if face is not None:
+            embs.append(eng.recognizer.embed(img, face))
+    if len(embs) == 2:
+        out["similarity"] = round(float(embs[0] @ embs[1]), 4)
+    out["timings_ms"] = {"total": _ms(t)}
+    return out
 
 
 def do_head_composite(eng, req: HeadCompositeRequest) -> dict:
@@ -762,6 +810,14 @@ async def head_composite(req: HeadCompositeRequest):
     ctx = await run_cpu(head_prepare, eng, req)
     ctx = await asyncio.get_running_loop().run_in_executor(state.gpu_executor, head_swap_composite, eng, req, ctx)
     return await run_cpu(head_finish, req, ctx)
+
+
+@app.post("/v1/face-similarity", dependencies=[Depends(require_key)])
+async def face_similarity(req: SimilarityRequest):
+    eng = engine()
+    if getattr(eng, "device", "cpu") == "cuda":
+        return await asyncio.get_running_loop().run_in_executor(state.gpu_executor, do_similarity, eng, req)
+    return await run_cpu(do_similarity, eng, req)
 
 
 @app.post("/v1/face-crop", dependencies=[Depends(require_key)])

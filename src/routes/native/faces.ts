@@ -14,6 +14,8 @@ const faceSwapBody = z.object({
   engine: z.enum(FACE_SWAP_ENGINES).optional(),
   /** Who does the AI edit (`qoder` or `byteplus` = Seedream). Default: the admin setting `editor`. Ignored by `swapper`. */
   editor: z.enum(FACE_SWAP_EDITORS).optional(),
+  /** `head_swap` + `editor: byteplus` only: return the Seedream image as is (sharper; no likeness lock, background redrawn). */
+  direct: z.boolean().optional(),
   /** 1–4 parallel results (default 1; always 1 for `swapper`). */
   n: z.number().int().min(1).max(MAX_FACE_SWAP_BATCH).optional(),
   callback_url: z.string().optional(),
@@ -76,6 +78,7 @@ export function faceRoutes(ctx: AppContext) {
       face: { id: face.id, name: face.name, fileId: face.fileId, portraitFileId: face.portraitFileId, combo: () => ctx.faces.comboFileId(face) },
       engine: b.engine,
       editor: b.editor,
+      direct: b.direct,
       n: b.n,
       allCandidates: b.all_candidates,
       callbackUrl: b.callback_url,

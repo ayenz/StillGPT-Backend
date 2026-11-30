@@ -265,14 +265,15 @@ class Swapper:
         lat = normed_embedding.reshape(1, -1) @ self.emap
         return (lat / np.linalg.norm(lat)).astype(np.float32)
 
-    def swap(self, img: np.ndarray, face: Face, latent: np.ndarray) -> np.ndarray:
-        """Swaps one face in place on a copy of img and returns it."""
+    def swap(self, img: np.ndarray, face: Face, latent: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+        """Swaps one face in place on a copy of img and returns it. `mask`: paste-back mask in the 128 crop
+        (default: swap_mask, a rounded box)."""
         M = umeyama(face.kps, arcface_template(self.size))
         crop = cv2.warpAffine(img, M, (self.size, self.size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         blob = cv2.dnn.blobFromImage(crop, 1.0 / 255.0, (self.size, self.size), (0.0, 0.0, 0.0), swapRB=True)
         pred = self.sess.run(None, {"target": blob, "source": latent})[0][0]
         fake = np.clip(pred.transpose(1, 2, 0) * 255.0, 0, 255)[:, :, ::-1].astype(np.float32)
-        return paste_aligned(img, fake, M, mask=swap_mask(self.size))
+        return paste_aligned(img, fake, M, mask=swap_mask(self.size) if mask is None else mask)
 
 
 def swap_mask(size: int) -> np.ndarray:
@@ -283,6 +284,20 @@ def swap_mask(size: int) -> np.ndarray:
     x1, y1, x2, y2 = int(size * 0.07), int(size * 0.11), int(size * 0.93), int(size * 0.94)
     cv2.rectangle(m, (x1, y1), (x2, y2), 1.0, -1)
     return np.clip(imaging.feather(m, size * 0.055), 0, 1)
+
+
+_OVAL_MASK: dict[int, np.ndarray] = {}
+
+
+def oval_swap_mask(size: int) -> np.ndarray:
+    """Paste-back mask for the 128 swap crop that covers brows to chin only: the swapper's 128 px output stays off the
+    forehead, fringe and the hair beside the cheeks, which keep the (sharper) pixels of the image being swapped."""
+    m = _OVAL_MASK.get(size)
+    if m is None:
+        m = np.zeros((size, size), np.float32)
+        cv2.ellipse(m, (64 * size // 128, 78 * size // 128), (40 * size // 128, 48 * size // 128), 0, 0, 360, 1.0, -1, cv2.LINE_AA)
+        m = _OVAL_MASK[size] = np.clip(imaging.feather(m, size * 0.06), 0, 1)
+    return m
 
 
 def paste_aligned(img: np.ndarray, crop: np.ndarray, M: np.ndarray, mask: np.ndarray, strength: float = 1.0) -> np.ndarray:

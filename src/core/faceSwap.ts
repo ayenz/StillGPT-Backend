@@ -101,6 +101,12 @@ export interface HeadSwapSettings {
   swapper: SwapperOptions;
   /** Blend the eyes of Qoder's candidate back over the swapper's result. */
   eye_keep: boolean;
+  /**
+   * Composite at the candidate's resolution (the original is enlarged first) with the oval swapper mask, so a small
+   * target does not shrink the head and the fringe keeps the candidate's detail. Tested 2026-11-30: sharper on all 8
+   * test targets, same likeness and same candidate picks.
+   */
+  sharp_composite: boolean;
 }
 
 export const HEAD_SWAP_MAX_CANDIDATES = 6;
@@ -112,8 +118,10 @@ export const DEFAULT_HEAD_SWAP_SETTINGS: HeadSwapSettings = {
     { template: HEAD_SWAP_Q4_PROMPT, reference: 'portrait' },
   ],
   describe_prompt: HEAD_SWAP_DESCRIBE_PROMPT,
-  swapper: { target_faces: 'largest', identity_mode: 'average', det_thresh: 0.5, restorer: 'gfpgan', restore_blend: 0.8, codeformer_fidelity: 0.7 },
+  // restore_blend 0.5 (was 0.8): less plastic skin and a little more likeness (0.876 vs 0.865 in the 2026-11-30 test)
+  swapper: { target_faces: 'largest', identity_mode: 'average', det_thresh: 0.5, restorer: 'gfpgan', restore_blend: 0.5, codeformer_fidelity: 0.7 },
   eye_keep: true,
+  sharp_composite: true,
 };
 
 /** Unknown description values (the describe step failed): the templates still read naturally. */
@@ -200,6 +208,7 @@ const headSwapPatch = z
     describe_prompt: prompt.nullable().optional(),
     swapper: swapperPatch.nullable().optional(),
     eye_keep: z.boolean().nullable().optional(),
+    sharp_composite: z.boolean().nullable().optional(),
   })
   .strict();
 

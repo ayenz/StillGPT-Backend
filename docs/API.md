@@ -809,6 +809,7 @@ models. A model is an official model id from the account's catalog or a custom i
 assigns each one a Seedream family, which decides resolutions, pixel sizes and the reference limit.
 It is used **only** with an explicit `provider: "byteplus"`: `auto` never picks it and nothing falls back to or from it.
 BytePlus bills each image; StillGPT records a usage event (`model: "byteplus:<family>@<resolution>"`, 0 credits).
+- Seedream 5.x is asked for JPEG (`output_format: jpeg`); 4.x answers JPEG anyway.
 - `GET /models` lists it with `models` (each: `id`, `label`, `family`, `family_label`, `resolutions`, `default_resolution`,
   `max_edit_inputs`, `output_sizes[resolution][size]` = the real output pixels, `price_per_image_usd` (indicative, keys may
   be missing)) and `default_model`; the default model's fields are repeated at the top level. Endpoint ids are never shown.
@@ -1092,6 +1093,7 @@ otherwise, `400 validation_error` if it is not an image).
 | `n` | int 1–4 | `1` | how many takes to make in parallel; **always 1 for `swapper`** |
 | `all_candidates` | boolean | `false` | `head_swap` only (ignored otherwise): every successful candidate composite becomes an output, the auto-selected best first, then the others by cost; stored as `face_swap.all_candidates: true` (`chosen` still marks the best). Credits are the same (the K candidates always run) |
 | `callback_url` | URL | – | POSTed when each job finishes (§9) |
+| `direct` | bool | `false` | `head_swap` + `editor: byteplus` only (else `400 validation_error`): one Seedream image per result is the output as is, with no swapper lock and no composite onto the original (`face_swap.direct: true`, one candidate) |
 | `editor` | `qoder` \| `byteplus` | admin setting `editor` | who does the AI edit (see the `editor` setting); ignored by `swapper`. `byteplus` while BytePlus has no usable model is `400 provider_unavailable` |
 | `settings_override` | object | – | **admin only**: same shape and validation as `PUT /admin/face-swap/settings`, merged onto the current settings for this batch only (`null`s ignored); affects the prompt, `crop_expand`, swapper `options` and the `head_swap` block snapshotted into the jobs; its `default_engine` only matters without `engine`. Global settings are not changed |
 | `tag` | string 1–64 `[A-Za-z0-9._:-]` | – | **admin only**: experiment label, stored as `request.face_swap.tag`; list with `GET /admin/face-swap/jobs?tag=` |
@@ -1140,14 +1142,16 @@ The result is always a JPEG.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/upscale/config` | – | what the upscale dialog offers (see below) |
-| POST | `/images/:fileId/upscale` | `{scale?, mode?, callback_url?}` (send `{}` for the defaults) | **always `202`** with the job (async) |
+| POST | `/images/:fileId/upscale` | `{scale?, mode?, engine?, callback_url?}` (send `{}` for the defaults) | **always `202`** with the job (async) |
 
 **`GET /upscale/config`** (any user):
 ```json
 { "available": true, "gpu": true, "max_pixels": 4200000, "scales": [2, 4], "modes": ["natural", "sharp"],
-  "default_scale": 4, "default_mode": "natural" }
+  "default_scale": 4, "default_mode": "natural",
+  "seedream": { "available": true, "label": "Seedream-5.5-u", "resolution": "2K", "face_change_threshold": 0.93 } }
 ```
-- `available`: an upscale backend is configured. Hide the "Upscale" action when `false`.
+- `available`: an upscale backend is configured. Hide the "Upscale" action when `false` and `seedream.available` is `false` too.
+- `seedream`: AI upscale on BytePlus's default model (`{available: false}` without one).
 - `gpu`: the fast GPU backend answered its readiness check (cached ~30 s). When `false` jobs still run, on the CPU (slower).
 
 **`POST /images/:fileId/upscale`**: `:fileId` is one of the user's images (an upload or a gallery output).
@@ -1155,6 +1159,7 @@ The result is always a JPEG.
 | field | type | default | notes |
 |---|---|---|---|
 | `scale` | `2` \| `4` | `4` | output = scale × the input's width and height |
+| `engine` | `esrgan` \| `seedream` | `esrgan` | `seedream`: Seedream redraws the photo at the model's largest resolution in the source's aspect ratio (`scale`/`mode` ignored). Sharper, but small details can change. BytePlus bills it; usage `byteplus:<family>@<res>:upscale`, 0 credits. When done, `request.upscale` has `engine: "seedream"`, `seedream {model_id, label, family, resolution, output_size}`, `width`, `height`, `face_similarity` (ArcFace, null without a face) and `face_changed` (`face_similarity < 0.93`; a plain resize scores ~0.99) |
 | `mode` | `natural` \| `sharp` | `natural` | `natural`: realistic detail (faces enhanced on the CPU, whole image on the GPU); `sharp` ("Tajam"): crisper, faster |
 | `callback_url` | URL | – | POSTed when the job finishes (§9) |
 
@@ -1428,6 +1433,7 @@ fields an admin never changed.
 | `default_engine` | `head_swap` \| `swapper_polish` \| `swapper` \| `qoder` \| `qoder_crop` | engine of a face swap without `engine` |
 | `editor` | `qoder` \| `byteplus` | what does the AI photo edit of `head_swap` (each take), `swapper_polish`, `qoder_crop` and `qoder`. `byteplus` = Seedream (Admin → BytePlus): same prompts, image 1 = target or close-up, image 2 = face; close-ups at the model's smallest resolution, whole photos at its default. A Seedream failure fails the swap with BytePlus's error (`content_rejected`, `provider_busy`, …; `head_swap_failed` lists it); there is **no** fallback to Qoder or the swapper. Usage is recorded as `byteplus:<family>@<res>:faceswap`, 0 credits. Snapshotted per job in `face_swap.editor` / `face_swap.byteplus`. Starting a swap when the model is unusable is `400 provider_unavailable` / `model_not_found` |
 | `editor_model` | BytePlus model id or `null` | `editor: byteplus` only; `null` = BytePlus's default model |
+| `head_swap.sharp_composite` | bool, default `true` | composite at the candidate's resolution (the original is enlarged with Lanczos first) with an oval swapper mask (brows to chin), so small targets stay sharp and the fringe keeps the candidate's detail. `false` = the old composite at the target's size with the box mask. `head_swap.swapper.restore_blend` default is 0.5 |
 | `qoder_prompt`, `qoder_crop_prompt`, `polish_prompt` | 20–4000 chars (trimmed) | prompts of the `qoder` / `qoder_crop` / `swapper_polish` engines |
 | `crop_expand` | 1.2–4 | close-up engines: crop side = `crop_expand` × the face's larger side |
 | `swapper.target_faces` | `largest` \| `all` | which faces in the target get swapped |

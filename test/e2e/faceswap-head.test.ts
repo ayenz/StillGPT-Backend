@@ -157,8 +157,9 @@ describe('head swap helpers', () => {
       { template: HEAD_SWAP_Q5_TEMPLATE, reference: 'combo' },
       { template: HEAD_SWAP_Q4_PROMPT, reference: 'portrait' },
     ]);
-    expect(DEFAULT_HEAD_SWAP_SETTINGS.swapper).toMatchObject({ restorer: 'gfpgan', restore_blend: 0.8 });
+    expect(DEFAULT_HEAD_SWAP_SETTINGS.swapper).toMatchObject({ restorer: 'gfpgan', restore_blend: 0.5 });
     expect(DEFAULT_HEAD_SWAP_SETTINGS.eye_keep).toBe(true);
+    expect(DEFAULT_HEAD_SWAP_SETTINGS.sharp_composite).toBe(true);
   });
 });
 
@@ -193,7 +194,7 @@ describe('head_swap engine', () => {
       expect(Buffer.from(c.body.original, 'base64').equals(targetBytes)).toBe(true);
       expect(Buffer.from(c.body.generated, 'base64').equals(makePng())).toBe(true); // the mock Qoder's candidate
       expect(c.body.sources.map((s: string) => Buffer.from(s, 'base64').equals(faceBytes))).toEqual([true]);
-      expect(c.body.options).toEqual({ swapper: DEFAULT_HEAD_SWAP_SETTINGS.swapper, eye_keep: true });
+      expect(c.body.options).toEqual({ swapper: DEFAULT_HEAD_SWAP_SETTINGS.swapper, eye_keep: true, swap_mask: 'oval', upscale_original: true });
     }
     // only one job paid for the description
     expect(b.jobs.map((j: any) => j.request.face_swap.describe_credits > 0).sort()).toEqual([false, true]);
@@ -446,7 +447,12 @@ describe('head swap settings', () => {
     expect(job.status).toBe('completed');
     expect(job.request.face_swap.candidates[0].prompt).toBe(`A single experimental head swap candidate with ${TRAITS.hair} kept.`);
     expect(sidecar.composites()).toHaveLength(1);
-    expect(sidecar.composites()[0]!.body.options).toEqual({ swapper: { ...DEFAULT_HEAD_SWAP_SETTINGS.swapper, det_thresh: 0.3 }, eye_keep: false });
+    expect(sidecar.composites()[0]!.body.options).toEqual({
+      swapper: { ...DEFAULT_HEAD_SWAP_SETTINGS.swapper, det_thresh: 0.3 },
+      eye_keep: false,
+      swap_mask: 'oval',
+      upscale_original: true,
+    });
     expect(h.ctx.faceSwapSettings.get()).toEqual(DEFAULT_FACE_SWAP_SETTINGS);
     expect((await json(await h.api('/api/v1/admin/face-swap/jobs?tag=hs-exp', { key: h.admin.apiKey }))).body.data.map((j: any) => j.id)).toEqual([job.id]);
 

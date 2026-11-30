@@ -112,7 +112,16 @@ describe('GET /upscale/config', () => {
   it('reports availability, the GPU and the options', async () => {
     const r = await json(await h.api('/api/v1/upscale/config'));
     expect(r.status).toBe(200);
-    expect(r.body).toEqual({ available: true, gpu: true, max_pixels: 4_200_000, scales: [2, 4], modes: ['natural', 'sharp'], default_scale: 4, default_mode: 'natural' });
+    expect(r.body).toEqual({
+      available: true,
+      gpu: true,
+      max_pixels: 4_200_000,
+      scales: [2, 4],
+      modes: ['natural', 'sharp'],
+      default_scale: 4,
+      default_mode: 'natural',
+      seedream: { available: false },
+    });
     gpu.setReady(false);
     await h.ctx.upscaler!.gpuReady(true);
     expect((await json(await h.api('/api/v1/upscale/config'))).body).toMatchObject({ available: true, gpu: false });

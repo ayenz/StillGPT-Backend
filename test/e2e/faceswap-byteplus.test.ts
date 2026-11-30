@@ -47,6 +47,7 @@ async function startFakes() {
         const features = { hair_dE: 5 + n, d_expr: 0.1, identity: 0.6, aligned: true, fallback: false, inliers: 80 };
         return reply(200, { image: makePng(7, 9, [n, 1, 2]).toString('base64'), mime_type: 'image/png', width: 7, height: 9, features, timings_ms: { total: 5 } });
       }
+      if (path === '/v1/face-similarity') return reply(200, { similarity: 0.9, face_a: true, face_b: true });
       if (path === '/v1/swap') return reply(200, { image: makePng(5, 5, [1, 2, 3]).toString('base64'), mime_type: 'image/png', width: 5, height: 5, target_faces: 1, source_faces: 1, timings_ms: {} });
       if (path === '/v1/face-crop') return reply(200, { crop: makePng(8, 8, [7, 8, 9]).toString('base64'), box: [10, 20, 300, 300], faces: 1 });
       if (path === '/v1/face-paste')
@@ -238,6 +239,67 @@ describe('face swap with the Seedream editor', () => {
     expect(r.status).toBe(400);
     expect(r.body.error.code).toBe('model_not_found');
     await setEditor({ editor: 'qoder', editor_model: null });
+  });
+});
+
+describe('sharper head swap, Seedream as is, Seedream upscale', () => {
+  it('head_swap composites with the oval mask on the enlarged original by default; Seedream 5.x answers JPEG', async () => {
+    await setEditor({ editor: 'byteplus', editor_model: null });
+    const { target, face } = await setup();
+    const batch = await runSwap(target.id, { face_id: face.id, engine: 'head_swap' });
+    expect(batch.jobs[0].status).toBe('completed');
+    const composites = f.sidecar.filter((c) => c.path === '/v1/head-composite');
+    expect(composites.length).toBeGreaterThan(0);
+    for (const c of composites) expect(c.body.options).toMatchObject({ swap_mask: 'oval', upscale_original: true, swapper: { restore_blend: 0.5 } });
+    expect(f.ark.every((c) => c.body.output_format === 'jpeg')).toBe(true);
+    expect(batch.jobs[0].request.face_swap.head_swap.sharp_composite).toBe(true);
+  });
+
+  it('sharp_composite off keeps the old composite', async () => {
+    await setEditor({ editor: 'qoder', head_swap: { sharp_composite: false } });
+    const { target, face } = await setup();
+    await runSwap(target.id, { face_id: face.id, engine: 'head_swap' });
+    const c = f.sidecar.find((x) => x.path === '/v1/head-composite')!;
+    expect(c.body.options.swap_mask).toBeUndefined();
+    expect(c.body.options.upscale_original).toBeUndefined();
+    await setEditor({ head_swap: { sharp_composite: null } });
+  });
+
+  it('direct: one Seedream image per result is the output, no composite', async () => {
+    await setEditor({ editor: 'byteplus' });
+    const { target, face } = await setup();
+    const batch = await runSwap(target.id, { face_id: face.id, engine: 'head_swap', direct: true, n: 2 });
+    expect(batch.jobs.map((j: any) => j.status)).toEqual(['completed', 'completed']);
+    expect(f.ark).toHaveLength(2);
+    expect(f.sidecar.filter((c) => c.path === '/v1/head-composite')).toHaveLength(0);
+    const job = batch.jobs[0];
+    expect(job.request.face_swap).toMatchObject({ direct: true, editor: 'byteplus' });
+    expect(job.request.face_swap.candidates).toHaveLength(1);
+    expect(job.outputs ?? job.files ?? job.file_ids).toHaveLength(1);
+    // only with Seedream on head_swap
+    const bad = await json(await h.api(`/api/v1/images/${target.id}/face-swap`, { method: 'POST', json: { face_id: face.id, engine: 'head_swap', editor: 'qoder', direct: true } }));
+    expect(bad.status).toBe(400);
+  });
+
+  it('Seedream upscale: largest resolution in the source ratio, face similarity recorded and flagged below 0.93', async () => {
+    const cfg = await json(await h.api('/api/v1/upscale/config'));
+    expect(cfg.body.seedream).toMatchObject({ available: true, label: 'Seedream 5.0 Pro', resolution: '2K', face_change_threshold: 0.93 });
+    const { target } = await setup();
+    const r = await json(await h.api(`/api/v1/images/${target.id}/upscale`, { method: 'POST', json: { engine: 'seedream' } }));
+    expect(r.status).toBe(202);
+    let job = r.body;
+    for (let i = 0; i < 100 && !['completed', 'failed'].includes(job.status); i++) {
+      await new Promise((res) => setTimeout(res, 50));
+      job = (await json(await h.api(`/api/v1/jobs/${r.body.id}`))).body;
+    }
+    expect(job.status).toBe('completed');
+    // 30x40 target = 3:4 -> Seedream 5.0 Pro 2K 3:4
+    expect(f.ark).toHaveLength(1);
+    expect(f.ark[0]!.body).toMatchObject({ size: '1776x2368', output_format: 'jpeg' });
+    expect(f.ark[0]!.body.prompt).toContain('Keep everything identical');
+    expect(job.request.upscale).toMatchObject({ engine: 'seedream', face_similarity: 0.9, face_changed: true, width: 1776, height: 2368, seedream: { resolution: '2K' } });
+    const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, job.id));
+    expect(usage.map((u) => u.model)).toContain('byteplus:seedream-5-0-pro@2K:upscale');
   });
 });
 

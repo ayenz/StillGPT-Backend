@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppContext } from '../../context.js';
 import { mediaJobs } from '../../db/schema.js';
-import { batchViewOf, IMAGE_SIZES, type ImageBatchView, type ImageRequest, imageBatchJson, isTerminal, jobTopic, MAX_IMAGE_BATCH, type MediaJobEvent, type MediaJobView, mediaJobJson, type VideoRequest } from '../../core/media.js';
+import { batchViewOf, IMAGE_SIZES, SEEDREAM_UPSCALE_FACE_MIN, UPSCALE_ENGINES, type ImageBatchView, type ImageRequest, imageBatchJson, isTerminal, jobTopic, MAX_IMAGE_BATCH, type MediaJobEvent, type MediaJobView, mediaJobJson, type VideoRequest } from '../../core/media.js';
 import { MAX_VARIATIONS, VARIATION_AXES } from '../../core/variations.js';
 import { WEBHOOK_EVENTS } from '../../core/webhooks.js';
 import { badRequest } from '../../errors.js';
@@ -41,6 +41,8 @@ const imageBody = z.object({
 const upscaleBody = z.object({
   scale: z.union(UPSCALE_SCALES.map((n) => z.literal(n))).optional(),
   mode: z.enum(UPSCALE_MODES).optional(),
+  /** `seedream`: AI upscale on BytePlus (sharper; small details may change). Default `esrgan`. */
+  engine: z.enum(UPSCALE_ENGINES).optional(),
   callback_url: z.string().optional(),
 });
 
@@ -150,7 +152,7 @@ export function mediaJobRoutes(ctx: AppContext) {
   /** Upscale 2x/4x on the upscale sidecar (GPU, CPU fallback; ~30–90 s). Free, no limits. Always async: 202. */
   app.post('/images/:fileId/upscale', async (c) => {
     const b = await body(c, upscaleBody);
-    const job = await ctx.media.upscale({ userId: c.get('user').id, fileId: c.req.param('fileId'), scale: b.scale, mode: b.mode, callbackUrl: b.callback_url });
+    const job = await ctx.media.upscale({ userId: c.get('user').id, fileId: c.req.param('fileId'), scale: b.scale, mode: b.mode, engine: b.engine, callbackUrl: b.callback_url });
     return c.json(mediaJobJson(job), 202);
   });
 
@@ -164,6 +166,13 @@ export function mediaJobRoutes(ctx: AppContext) {
       modes: UPSCALE_MODES,
       default_scale: 4,
       default_mode: 'natural',
+      // AI upscale on Seedream: BytePlus's default model at its largest resolution
+      seedream: (() => {
+        const m = ctx.byteplus.available ? ctx.byteplus.defaultModel() : null;
+        return m
+          ? { available: true, label: m.label, resolution: m.spec.resolutions[m.spec.resolutions.length - 1], face_change_threshold: SEEDREAM_UPSCALE_FACE_MIN }
+          : { available: false };
+      })(),
     }),
   );
 

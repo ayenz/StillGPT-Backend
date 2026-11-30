@@ -154,10 +154,14 @@ class FakeRecognizer:
 
 
 class FakeSwapper:
+    size = 128
+    masks: list = []
+
     def latent(self, emb):
         return emb[None]
 
-    def swap(self, img, face, latent):
+    def swap(self, img, face, latent, mask=None):
+        FakeSwapper.masks.append(mask)
         out = img.copy()
         x1, y1, x2, y2 = (int(v) for v in face.box)
         out[y1:y2, x1:x2] = (0, 0, 255)  # a red "swapped" face
@@ -286,3 +290,31 @@ def test_head_composite_on_cuda_hands_over_the_gpu(client):
         assert Up.released == 1
     finally:
         main.state.upscaler = None
+
+
+def test_head_composite_oval_mask_and_enlarged_original(client):
+    FakeSwapper.masks.clear()
+    r = client.post("/v1/head-composite", json=body(swap_mask="oval", upscale_original=True), headers=H)
+    assert r.status_code == 200, r.text
+    b = r.json()
+    # the 320x240 original was enlarged to the generated image's 640x480 before compositing
+    assert (b["width"], b["height"]) == (640, 480)
+    mask = FakeSwapper.masks[-1]
+    assert mask is not None and mask.shape == (128, 128)
+    assert mask[78, 64] > 0.99 and mask[5, 64] < 0.01 and mask[78, 2] < 0.01  # brows..chin only: no forehead, no sides
+
+
+def test_head_composite_defaults_keep_box_mask_and_size(client):
+    FakeSwapper.masks.clear()
+    b = client.post("/v1/head-composite", json=body(), headers=H).json()
+    assert (b["width"], b["height"]) == (320, 240) and FakeSwapper.masks[-1] is None
+
+
+def test_face_similarity(client):
+    a, blank = png(texture(240, 320, 1)), png(np.zeros((64, 64, 3), np.uint8))
+    r = client.post("/v1/face-similarity", json={"a": a, "b": a}, headers=H)
+    assert r.status_code == 200, r.text
+    assert r.json()["similarity"] == pytest.approx(1.0) and r.json()["face_a"] and r.json()["face_b"]
+    r = client.post("/v1/face-similarity", json={"a": a, "b": blank}, headers=H).json()
+    assert r["similarity"] is None and r["face_b"] is False
+    assert client.post("/v1/face-similarity", json={"a": a, "b": a}).status_code == 401
