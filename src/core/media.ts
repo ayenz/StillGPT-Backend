@@ -1997,6 +1997,14 @@ export class MediaService {
       return { fileIds: [], credits, error: { code: 'head_swap_failed', message: `All ${cands.length} head swap candidates failed (${reasons})${detail}` } };
     }
     await this.patchFaceSwap(jobId, { chosen: ok[0]!.i });
+    // every take kept: number the files by rank (…-1 = the pick), matching the best-first output order
+    if (fs.all_candidates) {
+      for (const [rank, x] of ok.entries()) {
+        const [file] = await this.d.db.select({ filename: files.filename }).from(files).where(eq(files.id, x.c.composite_file_id!));
+        const renamed = file?.filename.replace(/-\d+(\.[a-z0-9]+)$/i, `-${rank + 1}$1`);
+        if (file && renamed && renamed !== file.filename) await this.d.db.update(files).set({ filename: renamed }).where(eq(files.id, x.c.composite_file_id!));
+      }
+    }
     return { fileIds: fs.all_candidates ? ok.map((x) => x.c.composite_file_id!) : [ok[0]!.c.composite_file_id!], credits, error: null };
   }
 

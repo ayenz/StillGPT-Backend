@@ -246,6 +246,9 @@ describe('head_swap engine', () => {
     expect(fs.chosen).toBe(order[0].i);
     expect(job.outputs.map((o: any) => o.id)).toEqual(order.map((o: any) => fs.candidates[o.i].composite_file_id));
     expect(job.credits).toBeCloseTo(await usageTotal(job.id), 6);
+    // file names follow the rank (…-1 = the pick), not the take number
+    const names = await Promise.all(job.outputs.map(async (o: any) => (await fileRow(o.id)).filename));
+    expect(names.map((n: string) => n.match(/-(\d+)\.\w+$/)?.[1])).toEqual(order.map((_: any, rank: number) => String(rank + 1)));
     // other engines ignore it
     const q = await json(await swap(target.id, { face_id: face.id, engine: 'qoder', all_candidates: true }));
     expect(q.body.jobs[0].request.face_swap.all_candidates).toBeUndefined();
