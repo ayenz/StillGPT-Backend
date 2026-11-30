@@ -415,6 +415,12 @@ class Engine:
         with self._lock:
             m = self._models.get(key)
             if m is None:
+                if self.device != "cpu" and key in RESTORERS:
+                    # one restorer on the GPU at a time: codeformer + gfpgan + recognizer + swapper do not fit a 6 GB
+                    # card (cudnnCreate fails with CUDNN_STATUS_INTERNAL_ERROR when the second restorer loads)
+                    other = [k for k in RESTORERS if k != key and self._models.pop(k, None) is not None]
+                    if other:
+                        log.info("restorer swapped", extra={"device": self.device, "dropped": other, "loading": key})
                 t0 = time.monotonic()
                 m = self._models[key] = self._make(key)
                 if self.device != "cpu":

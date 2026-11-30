@@ -93,6 +93,25 @@ def test_cuda_engine_is_lazy_and_releasable(fake_models):
     assert fake_models[-1] == ("swapper", "cuda")
 
 
+def test_cuda_engine_keeps_one_restorer(fake_models):
+    """Both restorers next to recognizer + swapper overflow the 6 GB card: loading one drops the other."""
+    eng = E.Engine(PATHS, 2, "cuda")
+    fake_models.clear()
+    eng.ensure(["recognizer", "swapper", "gfpgan"])
+    eng.ensure(["recognizer", "swapper", "codeformer"])
+    assert sorted(eng._models) == ["codeformer", "recognizer", "swapper"]
+    eng.restorer("gfpgan")
+    assert sorted(eng._models) == ["gfpgan", "recognizer", "swapper"]
+    assert [k for k, _ in fake_models] == ["recognizer", "swapper", "gfpgan", "codeformer", "gfpgan"]
+
+
+def test_cpu_engine_keeps_both_restorers(fake_models):
+    eng = E.Engine(PATHS, 2)
+    eng.restorer("gfpgan")
+    eng.restorer("codeformer")
+    assert {"codeformer", "gfpgan"} <= set(eng._models)
+
+
 # ---------------------------------------------------------------- GPU hand-over
 
 
