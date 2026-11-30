@@ -225,7 +225,6 @@ export class BytePlusClient {
       response_format: 'b64_json',
       size: p.size,
       watermark: false,
-      sequential_image_generation: 'disabled',
       ...(p.images?.length ? { image: p.images.length === 1 ? p.images[0] : p.images } : {}),
     };
     const { json } = await this.send('/images/generations', { method: 'POST', body: JSON.stringify(body), timeoutMs: this.o.timeoutMs ?? 300_000 });

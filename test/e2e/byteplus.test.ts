@@ -108,6 +108,8 @@ describe('byteplus provider', () => {
     expect(ark.calls).toHaveLength(1);
     expect(ark.calls[0]!.body).toMatchObject({ model: ENDPOINT, prompt: 'kucing oranye', size: '5504x3040', response_format: 'b64_json', watermark: false });
     expect(ark.calls[0]!.body.image).toBeUndefined();
+    // Seedream 5.x rejects it (default is a single image anyway)
+    expect(ark.calls[0]!.body).not.toHaveProperty('sequential_image_generation');
     expect(h.qoder.state.sessions.size).toBe(0);
     const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, r.body.id));
     expect(usage).toEqual([expect.objectContaining({ model: 'byteplus:seedream-4-5@4K', creditsTotal: 0 })]);
