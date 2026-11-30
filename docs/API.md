@@ -809,7 +809,7 @@ models. A model is an official model id from the account's catalog or a custom i
 assigns each one a Seedream family, which decides resolutions, pixel sizes and the reference limit.
 It is used **only** with an explicit `provider: "byteplus"`: `auto` never picks it and nothing falls back to or from it.
 BytePlus bills each image; StillGPT records a usage event (`model: "byteplus:<family>@<resolution>"`, 0 credits).
-- Seedream 5.x is asked for JPEG (`output_format: jpeg`); 4.x answers JPEG anyway.
+- Outputs are stored as JPEG q95 4:4:4 (~1 MB at 2K). Seedream answers PNG (~5 MB); its own JPEG option is ~q75 4:2:0 and visibly loses skin and hair detail, so it is not used. Images with transparency stay PNG.
 - `GET /models` lists it with `models` (each: `id`, `label`, `family`, `family_label`, `resolutions`, `default_resolution`,
   `max_edit_inputs`, `output_sizes[resolution][size]` = the real output pixels, `price_per_image_usd` (indicative, keys may
   be missing)) and `default_model`; the default model's fields are repeated at the top level. Endpoint ids are never shown.

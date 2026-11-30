@@ -9,7 +9,7 @@ import { newId } from '../ids.js';
 import type { Logger } from '../log.js';
 import { type FaceBox, type FaceSwapClient, PATCH_MISALIGNED, type PasteAlignment, type SwapperOptions } from '../providers/faceswap.js';
 import type { BytePlusService } from './byteplus.js';
-import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, SEEDREAM_SPECS, type SeedreamFamily, seedreamOutputSize } from '../providers/byteplus.js';
+import { BYTEPLUS_RESOLUTIONS, type BytePlusImage, type BytePlusResolution, type SeedreamFamily, seedreamOutputSize } from '../providers/byteplus.js';
 import { FOLAX_PROMPT_MAX, type FolaxClient, type FolaxEditMode, type FolaxVideoJob, folaxError, toFolaxRatio } from '../providers/folax.js';
 import { UPSCALE_MAX_PIXELS, UPSCALE_MODES, UPSCALE_SCALES, type UpscaleBackend, type UpscaleClient, type UpscaleMode, type UpscaleScale } from '../providers/upscale.js';
 import type { QoderClient } from '../qoder/client.js';
@@ -1387,9 +1387,9 @@ export class MediaService {
     try {
       if (this.stopped) throw new ServerStopping();
       await c.markSent();
-      // JPEG where the family lets us choose: Seedream 5.x answers ~5 MB PNGs otherwise
-      const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images, ...(SEEDREAM_SPECS[model.family].outputFormat ? { outputFormat: 'jpeg' as const } : {}) });
-      const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: r.filename, mimeType: r.mimeType, bytes: r.bytes, jobId: job.id });
+      const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images });
+      const img = await compactSeedreamImage(r);
+      const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: img.filename, mimeType: img.mimeType, bytes: img.bytes, jobId: job.id });
       const usageModel = `byteplus:${model.family}@${c.resolution}${c.usageTag ? `:${c.usageTag}` : ''}`;
       await this.d.usage.record({ userId: job.userId, kind: 'image', model: usageModel, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
       return { fileIds: [file.id], credits: 0, error: null };
@@ -2579,4 +2579,21 @@ function videoInstruction(r: Record<string, unknown>, inputs: JobInput[]): strin
     promptSection(String(r.prompt)),
   ];
   return lines.join('\n');
+}
+
+/**
+ * Seedream 5.x answers ~5 MB PNGs at 2K; its own JPEG option is quality ~75 with 4:2:0 chroma, which visibly loses skin
+ * texture and fine hair (face PSNR 38 dB). We ask for PNG and store JPEG q95 4:4:4 (~1 MB, face PSNR 45 dB, visually the
+ * same). Images with transparency, or that sharp cannot read, are kept as they came.
+ */
+export async function compactSeedreamImage(img: BytePlusImage): Promise<{ filename: string; mimeType: string; bytes: Buffer }> {
+  if (img.mimeType !== 'image/png') return img;
+  try {
+    const meta = await sharp(img.bytes).metadata();
+    if (meta.hasAlpha) return img;
+    const bytes = await sharp(img.bytes).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+    return { filename: img.filename.replace(/\.png$/i, '.jpg'), mimeType: 'image/jpeg', bytes };
+  } catch {
+    return img;
+  }
 }

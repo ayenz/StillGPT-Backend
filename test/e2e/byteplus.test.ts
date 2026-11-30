@@ -2,7 +2,7 @@ import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { mediaJobs, usageEvents } from '../../src/db/schema.js';
+import { files, mediaJobs, usageEvents } from '../../src/db/schema.js';
 import { seedreamOutputSize, seedreamRatio } from '../../src/providers/byteplus.js';
 import { makePng } from '../mock-qoder/index.js';
 import { type Harness, startHarness } from './harness.js';
@@ -114,6 +114,10 @@ describe('byteplus provider', () => {
     const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, r.body.id));
     expect(usage).toEqual([expect.objectContaining({ model: 'byteplus:seedream-4-5@4K', creditsTotal: 0 })]);
     expect(r.body.request.byteplus).toMatchObject({ model_id: 'env', family_label: 'Seedream 4.5' });
+    // stored as our own JPEG q95 (Seedream's PNGs are ~5 MB; its JPEG option is ~q75 4:2:0)
+    const out = await db().select().from(files).where(eq(files.jobId, r.body.id));
+    expect(out.map((f) => f.mimeType)).toEqual(['image/jpeg']);
+    expect(out[0]!.filename).toBe('seedream.jpg');
   });
 
   it('defaults to the family resolution and sends input images as data URLs', async () => {

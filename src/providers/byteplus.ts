@@ -37,33 +37,31 @@ export interface SeedreamSpec {
   maxRefs: number;
   /** Indicative USD per image (BytePlus list price); missing = not published. */
   pricePerImage: Partial<Record<BytePlusResolution, number>>;
-  /** Takes `output_format` (5.x; their default is PNG, ~5 MB at 2K). 4.x always answers JPEG. */
-  outputFormat: boolean;
 }
 
 const PRO_TABLES = { '1K': T_1K, '1.5K': T_15K, '2K': T_2K_PRO };
 const PRO_RES: BytePlusResolution[] = ['1K', '1.5K', '2K'];
 
 export const SEEDREAM_SPECS: Record<SeedreamFamily, SeedreamSpec> = {
-  'seedream-5-5': { label: 'Seedream 5.5', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, outputFormat: true, pricePerImage: {} },
-  'seedream-5-0-pro': { label: 'Seedream 5.0 Pro', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, outputFormat: true, pricePerImage: { '1K': 0.02, '1.5K': 0.02, '2K': 0.04 } },
-  'seedream-5-0-flash': { label: 'Seedream 5.0 Flash', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, outputFormat: true, pricePerImage: {} },
+  'seedream-5-5': { label: 'Seedream 5.5', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, pricePerImage: {} },
+  'seedream-5-0-pro': { label: 'Seedream 5.0 Pro', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, pricePerImage: { '1K': 0.02, '1.5K': 0.02, '2K': 0.04 } },
+  'seedream-5-0-flash': { label: 'Seedream 5.0 Flash', resolutions: PRO_RES, defaultResolution: '2K', tables: PRO_TABLES, maxRefs: 10, pricePerImage: {} },
   'seedream-5-0-lite': {
     label: 'Seedream 5.0 Lite',
     resolutions: ['2K', '3K', '4K'],
     defaultResolution: '2K',
     tables: { '2K': T_2K, '3K': T_3K, '4K': T_4K },
     maxRefs: 14,
-    outputFormat: true, pricePerImage: { '2K': 0.02, '3K': 0.03, '4K': 0.04 },
+    pricePerImage: { '2K': 0.02, '3K': 0.03, '4K': 0.04 },
   },
-  'seedream-4-5': { label: 'Seedream 4.5', resolutions: ['2K', '4K'], defaultResolution: '2K', tables: { '2K': T_2K, '4K': T_4K }, maxRefs: 14, outputFormat: false, pricePerImage: { '2K': 0.02, '4K': 0.04 } },
+  'seedream-4-5': { label: 'Seedream 4.5', resolutions: ['2K', '4K'], defaultResolution: '2K', tables: { '2K': T_2K, '4K': T_4K }, maxRefs: 14, pricePerImage: { '2K': 0.02, '4K': 0.04 } },
   'seedream-4-0': {
     label: 'Seedream 4.0',
     resolutions: ['1K', '2K', '4K'],
     defaultResolution: '2K',
     tables: { '1K': T_1K_40, '2K': T_2K, '4K': T_4K },
     maxRefs: 14,
-    outputFormat: false, pricePerImage: { '1K': 0.01, '2K': 0.02, '4K': 0.04 },
+    pricePerImage: { '1K': 0.01, '2K': 0.02, '4K': 0.04 },
   },
 };
 
@@ -220,10 +218,9 @@ export class BytePlusClient {
    * One image from `model` (an `ep-…` endpoint or official model id). `images` are data URLs (edit / references).
    * Never retried: BytePlus bills every call it answers.
    */
-  async generate(p: { model: string; prompt: string; size: string; images?: string[]; outputFormat?: 'jpeg' | 'png' }): Promise<BytePlusImage> {
+  async generate(p: { model: string; prompt: string; size: string; images?: string[] }): Promise<BytePlusImage> {
     const body = {
       model: p.model,
-      ...(p.outputFormat ? { output_format: p.outputFormat } : {}),
       prompt: p.prompt,
       response_format: 'b64_json',
       size: p.size,

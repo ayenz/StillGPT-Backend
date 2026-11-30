@@ -251,7 +251,8 @@ describe('sharper head swap, Seedream as is, Seedream upscale', () => {
     const composites = f.sidecar.filter((c) => c.path === '/v1/head-composite');
     expect(composites.length).toBeGreaterThan(0);
     for (const c of composites) expect(c.body.options).toMatchObject({ swap_mask: 'oval', upscale_original: true, swapper: { restore_blend: 0.5 } });
-    expect(f.ark.every((c) => c.body.output_format === 'jpeg')).toBe(true);
+    // PNG from Seedream (its JPEG is ~q75 4:2:0); we store our own q95 JPEG
+    expect(f.ark.every((c) => c.body.output_format === undefined)).toBe(true);
     expect(batch.jobs[0].request.face_swap.head_swap.sharp_composite).toBe(true);
   });
 
@@ -295,7 +296,8 @@ describe('sharper head swap, Seedream as is, Seedream upscale', () => {
     expect(job.status).toBe('completed');
     // 30x40 target = 3:4 -> Seedream 5.0 Pro 2K 3:4
     expect(f.ark).toHaveLength(1);
-    expect(f.ark[0]!.body).toMatchObject({ size: '1776x2368', output_format: 'jpeg' });
+    expect(f.ark[0]!.body).toMatchObject({ size: '1776x2368' });
+    expect(f.ark[0]!.body.output_format).toBeUndefined();
     expect(f.ark[0]!.body.prompt).toContain('Keep everything identical');
     expect(job.request.upscale).toMatchObject({ engine: 'seedream', face_similarity: 0.9, face_changed: true, width: 1776, height: 2368, seedream: { resolution: '2K' } });
     const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, job.id));
