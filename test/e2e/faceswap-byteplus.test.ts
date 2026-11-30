@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { conversations, mediaJobs, usageEvents } from '../../src/db/schema.js';
+import { conversations, files, mediaJobs, usageEvents } from '../../src/db/schema.js';
 import { makePng } from '../mock-qoder/index.js';
 import { type Harness, startHarness } from './harness.js';
 import { readSse } from './native-sse.js';
@@ -254,6 +254,9 @@ describe('sharper head swap, Seedream as is, Seedream upscale', () => {
     // PNG from Seedream (its JPEG is ~q75 4:2:0); we store our own q95 JPEG
     expect(f.ark.every((c) => c.body.output_format === undefined)).toBe(true);
     expect(batch.jobs[0].request.face_swap.head_swap.sharp_composite).toBe(true);
+    // face swap takes are stored as JPEG q95 (working files sent to the sidecar)
+    const takes = await db().select().from(files).where(eq(files.jobId, batch.jobs[0].id));
+    expect(takes.filter((t) => t.filename.startsWith('seedream')).map((t) => t.mimeType)).toEqual(['image/jpeg', 'image/jpeg', 'image/jpeg']);
   });
 
   it('sharp_composite off keeps the old composite', async () => {
@@ -302,6 +305,9 @@ describe('sharper head swap, Seedream as is, Seedream upscale', () => {
     expect(job.request.upscale).toMatchObject({ engine: 'seedream', face_similarity: 0.9, face_changed: true, width: 1776, height: 2368, seedream: { resolution: '2K' } });
     const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, job.id));
     expect(usage.map((u) => u.model)).toContain('byteplus:seedream-5-0-pro@2K:upscale');
+    // AI upscale keeps the PNG
+    const out = await db().select().from(files).where(eq(files.jobId, job.id));
+    expect(out.map((f) => f.mimeType)).toEqual(['image/png']);
   });
 });
 

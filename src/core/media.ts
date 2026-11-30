@@ -1369,12 +1369,25 @@ export class MediaService {
       sent: !!row?.request[flag],
       markSent: () => this.mergeRequest(job.id, { [flag]: new Date().toISOString() }),
       usageTag: 'faceswap',
+      // face swap takes are working files (and the sidecar gets them over ZeroTier): ~1 MB JPEG q95 instead of ~5 MB PNG
+      compact: true,
     });
   }
 
   private async byteplusCall(
     job: MediaJob,
-    c: { modelId?: string; resolution: BytePlusResolution; size: string; prompt: string; inputIds: string[]; sent: boolean; markSent: () => Promise<void>; usageTag?: string },
+    c: {
+      modelId?: string;
+      resolution: BytePlusResolution;
+      size: string;
+      prompt: string;
+      inputIds: string[];
+      sent: boolean;
+      markSent: () => Promise<void>;
+      usageTag?: string;
+      /** Store JPEG q95 instead of Seedream's PNG (face swap only; generate and upscale keep the PNG). */
+      compact?: boolean;
+    },
   ): Promise<Outcome> {
     const bp = this.d.byteplus;
     // a model disabled after the job was queued still runs; one deleted since cannot
@@ -1388,7 +1401,7 @@ export class MediaService {
       if (this.stopped) throw new ServerStopping();
       await c.markSent();
       const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images });
-      const img = await compactSeedreamImage(r);
+      const img = c.compact ? await compactSeedreamImage(r) : r;
       const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: img.filename, mimeType: img.mimeType, bytes: img.bytes, jobId: job.id });
       const usageModel = `byteplus:${model.family}@${c.resolution}${c.usageTag ? `:${c.usageTag}` : ''}`;
       await this.d.usage.record({ userId: job.userId, kind: 'image', model: usageModel, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
@@ -2591,8 +2604,9 @@ function videoInstruction(r: Record<string, unknown>, inputs: JobInput[]): strin
 
 /**
  * Seedream 5.x answers ~5 MB PNGs at 2K; its own JPEG option is quality ~75 with 4:2:0 chroma, which visibly loses skin
- * texture and fine hair (face PSNR 38 dB). We ask for PNG and store JPEG q95 4:4:4 (~1 MB, face PSNR 45 dB, visually the
- * same). Images with transparency, or that sharp cannot read, are kept as they came.
+ * texture and fine hair (face PSNR 38 dB), so it is never used. Generate and AI upscale keep the PNG (the user wants full
+ * quality there); face swap takes are stored as JPEG q95 4:4:4 (~1 MB, face PSNR 45 dB, visually the same). Images with
+ * transparency, or that sharp cannot read, are kept as they came.
  */
 export async function compactSeedreamImage(img: BytePlusImage): Promise<{ filename: string; mimeType: string; bytes: Buffer }> {
   if (img.mimeType !== 'image/png') return img;

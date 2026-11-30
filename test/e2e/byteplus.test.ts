@@ -114,10 +114,10 @@ describe('byteplus provider', () => {
     const usage = await db().select().from(usageEvents).where(eq(usageEvents.jobId, r.body.id));
     expect(usage).toEqual([expect.objectContaining({ model: 'byteplus:seedream-4-5@4K', creditsTotal: 0 })]);
     expect(r.body.request.byteplus).toMatchObject({ model_id: 'env', family_label: 'Seedream 4.5' });
-    // stored as our own JPEG q95 (Seedream's PNGs are ~5 MB; its JPEG option is ~q75 4:2:0)
+    // generate keeps Seedream's PNG (full quality; only face swap takes are re-encoded)
     const out = await db().select().from(files).where(eq(files.jobId, r.body.id));
-    expect(out.map((f) => f.mimeType)).toEqual(['image/jpeg']);
-    expect(out[0]!.filename).toBe('seedream.jpg');
+    expect(out.map((f) => f.mimeType)).toEqual(['image/png']);
+    expect(out[0]!.filename).toBe('seedream.png');
   });
 
   it('defaults to the family resolution and sends input images as data URLs', async () => {
