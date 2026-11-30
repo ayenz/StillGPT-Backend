@@ -9,7 +9,7 @@ import { newId } from '../ids.js';
 import type { Logger } from '../log.js';
 import { type FaceBox, type FaceSwapClient, PATCH_MISALIGNED, type PasteAlignment, type SwapperOptions } from '../providers/faceswap.js';
 import type { BytePlusService } from './byteplus.js';
-import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, seedreamOutputSize } from '../providers/byteplus.js';
+import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, type SeedreamFamily, seedreamOutputSize } from '../providers/byteplus.js';
 import { FOLAX_PROMPT_MAX, type FolaxClient, type FolaxEditMode, type FolaxVideoJob, folaxError, toFolaxRatio } from '../providers/folax.js';
 import { UPSCALE_MAX_PIXELS, UPSCALE_MODES, UPSCALE_SCALES, type UpscaleBackend, type UpscaleClient, type UpscaleMode, type UpscaleScale } from '../providers/upscale.js';
 import type { QoderClient } from '../qoder/client.js';
@@ -19,6 +19,7 @@ import type { EventBus } from './bus.js';
 import {
   applyPatch,
   DEFAULT_HEAD_SWAP_SETTINGS,
+  type FaceSwapEditor,
   type FaceSwapEngine,
   type FaceSwapSettingsPatch,
   type FaceSwapSettingsService,
@@ -186,6 +187,10 @@ export interface FaceSwapJobInfo {
   face_name: string;
   /** Missing on phase-1 jobs (= `qoder`). */
   engine?: FaceSwapEngine;
+  /** `byteplus`: Seedream edits instead of Qoder (settings snapshot at creation); missing = `qoder`. */
+  editor?: FaceSwapEditor;
+  /** `editor: byteplus`: the model and resolution used for every edit of this job. */
+  byteplus?: { model_id: string; label: string; family: SeedreamFamily; resolution: BytePlusResolution };
   /** Admin experiment label (POST /images/:fileId/face-swap `tag`). */
   tag?: string;
   /** The face's reference image (identity source). */
@@ -729,7 +734,17 @@ export class MediaService {
     if (!(await settingsService.available(engine, { recheck: true })))
       throw badRequest(`The face swap engine ${engine} is not available right now`, 'engine_unavailable', { param: 'engine' });
     const n = engine === 'swapper' ? 1 : requested;
+    // Seedream instead of Qoder for the photo edit; the model and resolution are fixed for the whole batch
+    let editor: Pick<FaceSwapJobInfo, 'editor' | 'byteplus'> = {};
+    if (settings.editor === 'byteplus' && engine !== 'swapper') {
+      if (!this.d.byteplus) throw badRequest('Face swap is set to edit with BytePlus, but BytePlus is not configured', 'provider_unavailable', { param: 'engine' });
+      const m = this.d.byteplus.resolve(settings.editor_model ?? undefined);
+      // close-ups are small squares: the smallest resolution; whole photos: the model's default
+      const resolution = isCloseUpEngine(engine) ? m.spec.resolutions[0]! : m.spec.defaultResolution;
+      editor = { editor: 'byteplus', byteplus: { model_id: m.id, label: m.label, family: m.family, resolution } };
+    }
     const info: FaceSwapJobInfo = {
+      ...editor,
       source_file_id: req.targetFileId,
       face_id: req.face.id,
       face_name: req.face.name,
@@ -1178,7 +1193,7 @@ export class MediaService {
       }
       let outcome: Outcome;
       try {
-        outcome = await this.runQoderWithRetry(current);
+        outcome = await this.runEditor(current);
       } catch (err) {
         if (err instanceof ServerStopping) throw err;
         const e = toAppError(err);
@@ -1255,28 +1270,89 @@ export class MediaService {
    * Usage is recorded (model `byteplus:<family>@<resolution>`) without charging the user's credits.
    */
   private async runBytePlus(job: MediaJob): Promise<Outcome> {
-    const bp = this.d.byteplus;
     const info = job.request.byteplus as { model_id?: string; family: string; resolution: BytePlusResolution; output_size: string | null; sent_at?: string };
+    return this.byteplusCall(job, {
+      modelId: info.model_id,
+      resolution: info.resolution,
+      size: info.output_size ?? '2K',
+      prompt: String(job.request.prompt),
+      inputIds: inputIds(job),
+      sent: !!info.sent_at,
+      markSent: () => this.mergeRequest(job.id, { byteplus: { ...info, sent_at: new Date().toISOString() } }),
+    });
+  }
+
+  /**
+   * A face swap edit on Seedream (`face_swap.editor: byteplus`) instead of a Qoder turn: same prompt, inputs in the same
+   * order (image 1 = target or close-up, image 2 = face). `key` names the call (`main`, `crop<attempt>`, `hs<candidate>`);
+   * `byteplus_sent_<key>` is stored before sending, so a restart never pays for the same call twice.
+   */
+  private async faceSwapBytePlus(job: MediaJob, key: string, o: { prompt: string; inputIds: string[]; size: string }): Promise<Outcome> {
+    const bp = (job.request.face_swap as FaceSwapJobInfo).byteplus!;
+    const flag = `byteplus_sent_${key}`;
+    const [row] = await this.d.db.select({ request: mediaJobs.request }).from(mediaJobs).where(eq(mediaJobs.id, job.id));
+    return this.byteplusCall(job, {
+      modelId: bp.model_id,
+      resolution: bp.resolution,
+      size: seedreamOutputSize(bp.family, bp.resolution, o.size) ?? '2K',
+      prompt: o.prompt,
+      inputIds: o.inputIds,
+      sent: !!row?.request[flag],
+      markSent: () => this.mergeRequest(job.id, { [flag]: new Date().toISOString() }),
+      usageTag: 'faceswap',
+    });
+  }
+
+  private async byteplusCall(
+    job: MediaJob,
+    c: { modelId?: string; resolution: BytePlusResolution; size: string; prompt: string; inputIds: string[]; sent: boolean; markSent: () => Promise<void>; usageTag?: string },
+  ): Promise<Outcome> {
+    const bp = this.d.byteplus;
     // a model disabled after the job was queued still runs; one deleted since cannot
-    const model = info.model_id ? bp?.find(info.model_id) : bp?.defaultModel();
+    const model = c.modelId ? bp?.find(c.modelId) : bp?.defaultModel();
     if (!bp?.configured || !model) throw new AppError(503, 'provider_unavailable', 'The BytePlus model of this job is no longer configured');
-    if (info.sent_at) return { fileIds: [], credits: 0, error: { code: 'byteplus_interrupted', message: 'The server restarted while BytePlus was generating; not retried to avoid paying twice' } };
-    const inputs = await this.loadInputs(job.userId, inputIds(job));
+    if (c.sent) return { fileIds: [], credits: 0, error: { code: 'byteplus_interrupted', message: 'The server restarted while BytePlus was generating; not retried to avoid paying twice' } };
+    const inputs = await this.loadInputs(job.userId, c.inputIds);
     const images = await Promise.all(inputs.map(async (i) => `data:${i.file.mimeType};base64,${(await this.d.store.read(i.file)).toString('base64')}`));
     const release = await this.byteplusSlots.acquire();
     try {
       if (this.stopped) throw new ServerStopping();
-      const patch = { byteplus: { ...info, sent_at: new Date().toISOString() } };
-      await this.d.db
-        .update(mediaJobs)
-        .set({ request: sql`${mediaJobs.request} || ${JSON.stringify(patch)}::jsonb` })
-        .where(eq(mediaJobs.id, job.id));
-      const r = await bp.client.generate({ model: model.model, prompt: String(job.request.prompt), size: info.output_size ?? '2K', images });
+      await c.markSent();
+      const r = await bp.client.generate({ model: model.model, prompt: c.prompt, size: c.size, images });
       const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: r.filename, mimeType: r.mimeType, bytes: r.bytes, jobId: job.id });
-      await this.d.usage.record({ userId: job.userId, kind: 'image', model: `byteplus:${info.family}@${info.resolution}`, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
+      const usageModel = `byteplus:${model.family}@${c.resolution}${c.usageTag ? `:${c.usageTag}` : ''}`;
+      await this.d.usage.record({ userId: job.userId, kind: 'image', model: usageModel, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
       return { fileIds: [file.id], credits: 0, error: null };
     } finally {
       release();
+    }
+  }
+
+  /** Shallow-merges `patch` into the stored job request (in SQL, so concurrent candidate patches are kept). */
+  private async mergeRequest(jobId: string, patch: Record<string, unknown>): Promise<void> {
+    await this.d.db
+      .update(mediaJobs)
+      .set({ request: sql`${mediaJobs.request} || ${JSON.stringify(patch)}::jsonb` })
+      .where(eq(mediaJobs.id, jobId));
+  }
+
+  /**
+   * The photo edit of a face swap or plain Qoder image job: Seedream when the face swap was created with
+   * `editor: byteplus` (a failure is the job's error, no fallback), else a Qoder turn.
+   */
+  private async runEditor(job: MediaJob): Promise<Outcome> {
+    const fs = job.request.face_swap as FaceSwapJobInfo | undefined;
+    if (fs?.editor !== 'byteplus') return this.runQoderWithRetry(job);
+    try {
+      return await this.faceSwapBytePlus(job, isCloseUpEngine(fs.engine ?? null) ? `crop${fs.attempts ?? 1}` : 'main', {
+        prompt: String(job.request.prompt),
+        inputIds: inputIds(job),
+        size: String(job.request.size),
+      });
+    } catch (err) {
+      if (err instanceof ServerStopping) throw err;
+      const e = toAppError(err);
+      return { fileIds: [], credits: 0, error: { code: e.code, message: e.message } };
     }
   }
 
@@ -1447,9 +1523,10 @@ export class MediaService {
   /** Store a new `request.face_swap` on the job; returns the updated row. */
   private async saveFaceSwap(job: MediaJob, fs: FaceSwapJobInfo, set: Partial<Pick<MediaJob, 'credits' | 'qoderSessionId' | 'lastEventId'>> = {}, extra: Record<string, unknown> = {}): Promise<MediaJob> {
     const request = { ...job.request, ...extra, face_swap: fs };
+    // merged in SQL: keys stored meanwhile (e.g. `byteplus_sent_*`) must survive a stale in-memory `job`
     const [row] = await this.d.db
       .update(mediaJobs)
-      .set({ request, ...set })
+      .set({ request: sql`${mediaJobs.request} || ${JSON.stringify({ ...extra, face_swap: fs })}::jsonb`, ...set })
       .where(eq(mediaJobs.id, job.id))
       .returning();
     return row ?? { ...job, ...set, request };
@@ -1520,7 +1597,7 @@ export class MediaService {
       this.d.log.warn('media.face_crop_misaligned_retry', { jobId: job.id, attempt: attempts + 1 });
       current = await this.saveFaceSwap(current, { ...next, attempts: attempts + 1 }, { credits: total(outcome.credits), qoderSessionId: null, lastEventId: null });
       try {
-        outcome = await this.runQoderWithRetry(current);
+        outcome = await this.runEditor(current);
       } catch (err) {
         const e = toAppError(err);
         return { fileIds: [], credits: total(null), error: { code: e.code, message: e.message } };
@@ -1578,7 +1655,8 @@ export class MediaService {
       const outputs = await this.d.db.select().from(files).where(inArray(files.id, outcome.fileIds));
       const raw = outcome.fileIds
         .map((id) => outputs.find((f) => f.id === id))
-        .find((f) => f && f.qoderFileId && f.mimeType.startsWith('image/') && !rejected.has(f.id));
+        // (a Seedream edit has no qoder file id; its outcome only ever holds the one fresh output)
+        .find((f) => f && (f.qoderFileId || fs.editor === 'byteplus') && f.mimeType.startsWith('image/') && !rejected.has(f.id));
       if (!raw) return { outcome: { ...outcome, fileIds: [], error: { code: 'no_output', message: 'Qoder did not deliver an edited crop' } } };
       rawId = raw.id;
       const [target] = await this.loadInputs(job.userId, [fs.source_file_id]);
@@ -1693,6 +1771,8 @@ export class MediaService {
    * queue-full/draining re-submits; each attempt holds a head swap slot only while it runs). Credits add up over attempts.
    */
   private async headCandidateTurn(job: MediaJob, i: number, cand: HeadSwapCandidate, prompt: string): Promise<Outcome> {
+    const fs = job.request.face_swap as FaceSwapJobInfo;
+    if (fs.editor === 'byteplus') return this.faceSwapBytePlus(job, `hs${i}`, { prompt, inputIds: [fs.source_file_id, cand.reference_file_id], size: String(job.request.size) });
     if (cand.job_qoder_session) {
       const recovered = await this.recoverHeadCandidate(job, i, cand);
       if (recovered) return recovered;
@@ -1794,7 +1874,9 @@ export class MediaService {
       .sort((a, b) => a.c.cost! - b.c.cost! || a.i - b.i);
     if (!ok.length) {
       const reasons = [...new Set(cands.map((c) => c.error?.code ?? 'unknown'))].join(', ');
-      return { fileIds: [], credits, error: { code: 'head_swap_failed', message: `All ${cands.length} head swap candidates failed (${reasons})` } };
+      const first = cands.find((c) => c.error?.message)?.error?.message;
+      const detail = fs.editor === 'byteplus' && first ? `: ${first}` : '';
+      return { fileIds: [], credits, error: { code: 'head_swap_failed', message: `All ${cands.length} head swap candidates failed (${reasons})${detail}` } };
     }
     await this.patchFaceSwap(jobId, { chosen: ok[0]!.i });
     return { fileIds: fs.all_candidates ? ok.map((x) => x.c.composite_file_id!) : [ok[0]!.c.composite_file_id!], credits, error: null };
@@ -1844,6 +1926,8 @@ export class MediaService {
   /** The Qoder outcome, or (when it failed for a reason our own limits did not cause) the fallback's. */
   private async orQoderFallback(job: MediaJob, outcome: Outcome): Promise<Outcome> {
     if (!failedOutcome(outcome) || this.stopped) return outcome;
+    // Seedream face swaps show their own error instead of switching engines
+    if ((job.request.face_swap as FaceSwapJobInfo | undefined)?.editor === 'byteplus') return outcome;
     const code = outcome.error?.code ?? 'no_output';
     if (NO_QODER_FALLBACK.has(code)) return outcome;
     const to = this.qoderFallbackFor(job);
@@ -1911,7 +1995,8 @@ export class MediaService {
   /** Time-based progress estimate (upstream reports none), capped at 95 until the job is done. */
   private trackProgress(job: MediaJob, startedAt: Date): () => void {
     const edit = folaxEditOf(job);
-    const base = faceSwapEngineOf(job) === 'head_swap' ? EXPECTED_MS.head_swap : edit ? EXPECTED_MS.folax_edit : usesBytePlus(job) ? (['3K', '4K'].includes(String((job.request.byteplus as { resolution?: unknown } | undefined)?.resolution)) ? EXPECTED_MS.byteplus_large : EXPECTED_MS.byteplus) : usesFolaxVideo(job) ? EXPECTED_MS.folax_video : usesFolax(job) ? EXPECTED_MS.folax : faceSwapEngineOf(job) === 'swapper' ? EXPECTED_MS.faceswap : upscaleOf(job) ? EXPECTED_MS.upscale : EXPECTED_MS[job.kind];
+    const seedreamSwap = (job.request.face_swap as FaceSwapJobInfo | undefined)?.editor === 'byteplus';
+    const base = faceSwapEngineOf(job) === 'head_swap' ? (seedreamSwap ? EXPECTED_MS.byteplus_large : EXPECTED_MS.head_swap) : edit ? EXPECTED_MS.folax_edit : usesBytePlus(job) ? (['3K', '4K'].includes(String((job.request.byteplus as { resolution?: unknown } | undefined)?.resolution)) ? EXPECTED_MS.byteplus_large : EXPECTED_MS.byteplus) : usesFolaxVideo(job) ? EXPECTED_MS.folax_video : usesFolax(job) ? EXPECTED_MS.folax : faceSwapEngineOf(job) === 'swapper' ? EXPECTED_MS.faceswap : upscaleOf(job) ? EXPECTED_MS.upscale : EXPECTED_MS[job.kind];
     const expected = base * (job.kind === 'video' && !usesFolaxVideo(job) ? Math.max(1, Number(job.request.seconds) / 5) ** 0.5 : 1);
     let last = 0;
     const timer = setInterval(() => {

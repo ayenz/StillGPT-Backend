@@ -1404,6 +1404,8 @@ fields an admin never changed.
 
 ```json
 { "default_engine": "head_swap",
+  "editor": "qoder",
+  "editor_model": null,
   "qoder_prompt": "Face swap. Image 1 is the target photo …",
   "qoder_crop_prompt": "Make the person in image 1 look exactly like the person in image 2. …",
   "polish_prompt": "Photo retouch of a close-up crop. …",
@@ -1423,6 +1425,8 @@ fields an admin never changed.
 | setting | range | meaning |
 |---|---|---|
 | `default_engine` | `head_swap` \| `swapper_polish` \| `swapper` \| `qoder` \| `qoder_crop` | engine of a face swap without `engine` |
+| `editor` | `qoder` \| `byteplus` | what does the AI photo edit of `head_swap` (each take), `swapper_polish`, `qoder_crop` and `qoder`. `byteplus` = Seedream (Admin → BytePlus): same prompts, image 1 = target or close-up, image 2 = face; close-ups at the model's smallest resolution, whole photos at its default. A Seedream failure fails the swap with BytePlus's error (`content_rejected`, `provider_busy`, …; `head_swap_failed` lists it); there is **no** fallback to Qoder or the swapper. Usage is recorded as `byteplus:<family>@<res>:faceswap`, 0 credits. Snapshotted per job in `face_swap.editor` / `face_swap.byteplus`. Starting a swap when the model is unusable is `400 provider_unavailable` / `model_not_found` |
+| `editor_model` | BytePlus model id or `null` | `editor: byteplus` only; `null` = BytePlus's default model |
 | `qoder_prompt`, `qoder_crop_prompt`, `polish_prompt` | 20–4000 chars (trimmed) | prompts of the `qoder` / `qoder_crop` / `swapper_polish` engines |
 | `crop_expand` | 1.2–4 | close-up engines: crop side = `crop_expand` × the face's larger side |
 | `swapper.target_faces` | `largest` \| `all` | which faces in the target get swapped |

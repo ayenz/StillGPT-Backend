@@ -132,8 +132,16 @@ export function headSwapCost(f: { hair_dE: number; d_expr: number; identity: num
   return Math.min(f.hair_dE, 40) / 10 + f.d_expr * 4 - f.identity * 2;
 }
 
+/** What edits the photo in the engines that used Qoder (`qoder`, `qoder_crop`, `swapper_polish`, `head_swap`). */
+export const FACE_SWAP_EDITORS = ['qoder', 'byteplus'] as const;
+export type FaceSwapEditor = (typeof FACE_SWAP_EDITORS)[number];
+
 export interface FaceSwapSettings {
   default_engine: FaceSwapEngine;
+  /** `byteplus`: Seedream does the edit instead of Qoder; a Seedream failure fails the swap (no fallback). */
+  editor: FaceSwapEditor;
+  /** BytePlus model id (Admin → BytePlus) for `editor: byteplus`; null = BytePlus's default model. */
+  editor_model: string | null;
   qoder_prompt: string;
   qoder_crop_prompt: string;
   polish_prompt: string;
@@ -145,6 +153,8 @@ export interface FaceSwapSettings {
 
 export const DEFAULT_FACE_SWAP_SETTINGS: FaceSwapSettings = {
   default_engine: 'head_swap',
+  editor: 'qoder',
+  editor_model: null,
   qoder_prompt: FACE_SWAP_PROMPT,
   qoder_crop_prompt: FACE_SWAP_CROP_PROMPT,
   polish_prompt: FACE_SWAP_POLISH_PROMPT,
@@ -167,6 +177,8 @@ const swapperFields = {
 };
 const settingsFields = {
   default_engine: z.enum(FACE_SWAP_ENGINES),
+  editor: z.enum(FACE_SWAP_EDITORS),
+  editor_model: z.string().trim().min(1).max(120),
   qoder_prompt: prompt,
   qoder_crop_prompt: prompt,
   polish_prompt: prompt,
