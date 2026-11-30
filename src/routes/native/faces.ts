@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppContext } from '../../context.js';
 import type { Face } from '../../core/faces.js';
-import { applyPatch, DEFAULT_FACE_SWAP_SETTINGS, FACE_SWAP_ENGINES, type FaceSwapSettings, faceSwapSettingsPatch } from '../../core/faceSwap.js';
+import { applyPatch, DEFAULT_FACE_SWAP_SETTINGS, FACE_SWAP_EDITORS, FACE_SWAP_ENGINES, type FaceSwapSettings, faceSwapSettingsPatch } from '../../core/faceSwap.js';
 import { imageBatchJson, MAX_FACE_SWAP_BATCH, mediaJobJson } from '../../core/media.js';
 import { badRequest, forbidden } from '../../errors.js';
 import type { Env } from '../../http.js';
@@ -12,6 +12,8 @@ const faceSwapBody = z.object({
   face_id: z.string().min(1),
   /** Default: the admin setting `default_engine`. */
   engine: z.enum(FACE_SWAP_ENGINES).optional(),
+  /** Who does the AI edit (`qoder` or `byteplus` = Seedream). Default: the admin setting `editor`. Ignored by `swapper`. */
+  editor: z.enum(FACE_SWAP_EDITORS).optional(),
   /** 1–4 parallel results (default 1; always 1 for `swapper`). */
   n: z.number().int().min(1).max(MAX_FACE_SWAP_BATCH).optional(),
   callback_url: z.string().optional(),
@@ -73,6 +75,7 @@ export function faceRoutes(ctx: AppContext) {
       targetFileId: c.req.param('fileId'),
       face: { id: face.id, name: face.name, fileId: face.fileId, portraitFileId: face.portraitFileId, combo: () => ctx.faces.comboFileId(face) },
       engine: b.engine,
+      editor: b.editor,
       n: b.n,
       allCandidates: b.all_candidates,
       callbackUrl: b.callback_url,
@@ -83,9 +86,21 @@ export function faceRoutes(ctx: AppContext) {
   });
 
   /** What the face swap dialog offers: default engine, which engines can run now, max results. */
-  app.get('/face-swap/config', async (c) =>
-    c.json({ default_engine: ctx.faceSwapSettings.get().default_engine, engines: await ctx.faceSwapSettings.engines(), max_n: MAX_FACE_SWAP_BATCH }),
-  );
+  app.get('/face-swap/config', async (c) => {
+    const s = ctx.faceSwapSettings.get();
+    // the Seedream model a swap would use: the admin's editor_model, else BytePlus's default
+    const seedream = ctx.byteplus.usableModels().find((m) => m.id === s.editor_model) ?? (s.editor_model ? null : ctx.byteplus.defaultModel());
+    return c.json({
+      default_engine: s.default_engine,
+      engines: await ctx.faceSwapSettings.engines(),
+      max_n: MAX_FACE_SWAP_BATCH,
+      default_editor: s.editor,
+      editors: {
+        qoder: { available: true, label: 'Qoder' },
+        byteplus: { available: !!seedream, label: seedream?.label ?? 'Seedream' },
+      },
+    });
+  });
 
   return app;
 }

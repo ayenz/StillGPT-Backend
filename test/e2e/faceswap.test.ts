@@ -139,6 +139,8 @@ describe('GET /face-swap/config', () => {
         qoder_crop: { available: true },
       },
       max_n: 4,
+      default_editor: 'qoder',
+      editors: { qoder: { available: true, label: 'Qoder' }, byteplus: { available: false, label: 'Seedream' } },
     });
   });
 

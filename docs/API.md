@@ -1010,7 +1010,7 @@ likeness of `head_swap`). A **face swap** puts a saved face onto a target image 
 | POST | `/faces` | `{name, file_id, portrait_file_id?}` | `201` face |
 | PATCH | `/faces/:id` | `{name?, portrait_file_id?}` (`portrait_file_id: null` removes the portrait) | face |
 | DELETE | `/faces/:id` | – | `204`. The file and earlier face-swap results stay |
-| GET | `/face-swap/config` | – | `{default_engine, engines, max_n}` (see below) |
+| GET | `/face-swap/config` | – | `{default_engine, engines, max_n, default_editor, editors: {qoder: {available, label}, byteplus: {available, label}}}` (see below; `editors.byteplus.label` = the Seedream model a swap would use) |
 | POST | `/images/:fileId/face-swap` | `{face_id, engine?, n?, all_candidates?, callback_url?}` | **always `202`** with an image batch (async) |
 
 Face:
@@ -1092,6 +1092,7 @@ otherwise, `400 validation_error` if it is not an image).
 | `n` | int 1–4 | `1` | how many takes to make in parallel; **always 1 for `swapper`** |
 | `all_candidates` | boolean | `false` | `head_swap` only (ignored otherwise): every successful candidate composite becomes an output, the auto-selected best first, then the others by cost; stored as `face_swap.all_candidates: true` (`chosen` still marks the best). Credits are the same (the K candidates always run) |
 | `callback_url` | URL | – | POSTed when each job finishes (§9) |
+| `editor` | `qoder` \| `byteplus` | admin setting `editor` | who does the AI edit (see the `editor` setting); ignored by `swapper`. `byteplus` while BytePlus has no usable model is `400 provider_unavailable` |
 | `settings_override` | object | – | **admin only**: same shape and validation as `PUT /admin/face-swap/settings`, merged onto the current settings for this batch only (`null`s ignored); affects the prompt, `crop_expand`, swapper `options` and the `head_swap` block snapshotted into the jobs; its `default_engine` only matters without `engine`. Global settings are not changed |
 | `tag` | string 1–64 `[A-Za-z0-9._:-]` | – | **admin only**: experiment label, stored as `request.face_swap.tag`; list with `GET /admin/face-swap/jobs?tag=` |
 

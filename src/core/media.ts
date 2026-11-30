@@ -169,6 +169,8 @@ export interface FaceSwapRequest {
   };
   /** Default: the admin setting `default_engine`. */
   engine?: FaceSwapEngine;
+  /** Who does the AI edit; default: the admin setting `editor`. */
+  editor?: FaceSwapEditor;
   /** `head_swap`: every successful candidate becomes an output (best first), not only the best. */
   allCandidates?: boolean;
   /** 1–MAX_FACE_SWAP_BATCH, default 1; always 1 for `swapper` (deterministic). */
@@ -736,7 +738,7 @@ export class MediaService {
     const n = engine === 'swapper' ? 1 : requested;
     // Seedream instead of Qoder for the photo edit; the model and resolution are fixed for the whole batch
     let editor: Pick<FaceSwapJobInfo, 'editor' | 'byteplus'> = {};
-    if (settings.editor === 'byteplus' && engine !== 'swapper') {
+    if ((req.editor ?? settings.editor) === 'byteplus' && engine !== 'swapper') {
       if (!this.d.byteplus) throw badRequest('Face swap is set to edit with BytePlus, but BytePlus is not configured', 'provider_unavailable', { param: 'engine' });
       const m = this.d.byteplus.resolve(settings.editor_model ?? undefined);
       // close-ups are small squares: the smallest resolution; whole photos: the model's default

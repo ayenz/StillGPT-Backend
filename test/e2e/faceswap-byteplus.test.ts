@@ -214,6 +214,23 @@ describe('face swap with the Seedream editor', () => {
     expect(f.ark).toHaveLength(0);
   });
 
+  it('a swap can pick its editor; /face-swap/config tells the dialog what is available', async () => {
+    await setEditor({ editor: 'qoder', editor_model: null });
+    const cfg = await json(await h.api('/api/v1/face-swap/config'));
+    expect(cfg.body).toMatchObject({ default_editor: 'qoder', editors: { qoder: { available: true }, byteplus: { available: true, label: 'Seedream 5.0 Pro' } } });
+    const { target, face } = await setup();
+    const seedream = await runSwap(target.id, { face_id: face.id, engine: 'qoder', editor: 'byteplus' });
+    expect(seedream.jobs[0].request.face_swap.editor).toBe('byteplus');
+    expect(f.ark).toHaveLength(1);
+
+    await setEditor({ editor: 'byteplus' });
+    f.reset();
+    const qoder = await runSwap(target.id, { face_id: face.id, engine: 'qoder', editor: 'qoder' });
+    expect(qoder.jobs[0].request.face_swap.editor).toBeUndefined();
+    expect(f.ark).toHaveLength(0);
+    expect((await json(await h.api(`/api/v1/images/${target.id}/face-swap`, { method: 'POST', json: { face_id: face.id, editor: 'gemini' } }))).status).toBe(400);
+  });
+
   it('refuses to start when the editor model is unknown', async () => {
     await setEditor({ editor: 'byteplus', editor_model: 'gone' });
     const { target, face } = await setup();
