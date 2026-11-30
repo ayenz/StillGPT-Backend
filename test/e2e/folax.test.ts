@@ -264,6 +264,7 @@ describe('folax provider (native)', () => {
     expect(models.body.image_providers).toEqual([
       expect.objectContaining({ id: 'qoder', available: true, edits: true }),
       expect.objectContaining({ id: 'folax', available: true, edits: true, max_edit_inputs: 1, images_per_call: 2, ratios: ['1:1', '4:3', '3:4', '16:9', '9:16'] }),
+      expect.objectContaining({ id: 'byteplus', available: false }),
     ]);
   });
 });

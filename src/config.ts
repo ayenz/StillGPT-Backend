@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SEEDREAM_FAMILIES } from './providers/byteplus.js';
 
 const DEFAULT_ALIASES: Record<string, string[]> = {
   default: ['auto', 'efficient'],
@@ -104,6 +105,15 @@ const schema = z
     FOLAX_API_KEY: optionalString(z.string().min(1)),
     /** Folax calls in flight at once (a batch of n runs n calls). Keep ≤ the adapter's `max_concurrency`. */
     FOLAX_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(8),
+    /** BytePlus ModelArk (Seedream) images. Normally set in Admin → BytePlus; these env values are the defaults until an admin saves settings. */
+    BYTEPLUS_API_KEY: optionalString(z.string().min(10)),
+    BYTEPLUS_BASE_URL: z.string().url().default('https://ark.ap-southeast.bytepluses.com/api/v3'),
+    /** Optional first model (inference endpoint `ep-…` or model id) until an admin saves a model list. */
+    BYTEPLUS_IMAGE_MODEL: optionalString(z.string().min(1)),
+    /** Seedream version behind BYTEPLUS_IMAGE_MODEL (an `ep-…` id does not say): sets resolutions, pixel sizes and the reference limit. */
+    BYTEPLUS_IMAGE_FAMILY: z.enum(SEEDREAM_FAMILIES).default('seedream-4-5'),
+    /** BytePlus calls in flight at once. */
+    BYTEPLUS_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
     /** Gemini API key (Google AI Studio) for helper prompts and `gemini/…` chat models; an admin can set/override it (PUT /admin/gemini). */
     GEMINI_API_KEY: optionalString(z.string().min(10)),
     GEMINI_BASE_URL: z.string().url().default('https://generativelanguage.googleapis.com/v1beta'),

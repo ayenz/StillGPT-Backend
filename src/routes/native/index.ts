@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { AppContext } from '../../context.js';
 import { type Env, requireAdmin, requireUser } from '../../http.js';
 import { adminRoutes, authRoutes, meRoutes } from './account.js';
+import { byteplusAdminRoutes } from './byteplus.js';
 import { conversationRoutes } from './conversations.js';
 import { faceRoutes, faceSwapAdminRoutes } from './faces.js';
 import { folaxAdminRoutes, folaxRoutes } from './folax.js';
@@ -29,6 +30,7 @@ export function nativeRoutes(ctx: AppContext) {
   app.route('/', faceSwapAdminRoutes(ctx));
   app.route('/', folaxAdminRoutes(ctx));
   app.route('/', geminiAdminRoutes(ctx));
+  app.route('/', byteplusAdminRoutes(ctx));
   app.route('/', runAdminRoutes(ctx));
   app.route('/', conversationRoutes(ctx));
   app.route('/', fileRoutes(ctx));

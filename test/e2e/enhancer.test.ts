@@ -167,6 +167,7 @@ describe('image providers without Folax', () => {
     expect(models.body.image_providers).toEqual([
       expect.objectContaining({ id: 'qoder', available: true }),
       expect.objectContaining({ id: 'folax', available: false }),
+      expect.objectContaining({ id: 'byteplus', available: false }),
     ]);
     const r = await json(await h.api('/api/v1/images', { method: 'POST', json: { prompt: 'x', provider: 'folax' } }));
     expect(r.status).toBe(400);

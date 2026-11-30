@@ -8,6 +8,7 @@ import { MAX_VARIATIONS, VARIATION_AXES } from '../../core/variations.js';
 import { WEBHOOK_EVENTS } from '../../core/webhooks.js';
 import { badRequest } from '../../errors.js';
 import type { Env } from '../../http.js';
+import { seedreamOutputSize } from '../../providers/byteplus.js';
 import { FOLAX_PROMPT_MAX, FOLAX_RATIOS } from '../../providers/folax.js';
 import { UPSCALE_MAX_PIXELS, UPSCALE_MODES, UPSCALE_SCALES } from '../../providers/upscale.js';
 import { assertUploadSize, body, fileView, formFiles, limitParam, type SseEvent, saveUpload, sse } from './util.js';
@@ -21,6 +22,10 @@ const imageBody = z.object({
   enhance: z.unknown().optional(),
   input_file_ids: z.unknown().optional(),
   provider: z.unknown().optional(),
+  /** Provider `byteplus` only: 1K / 1.5K / 2K / 3K / 4K (what the configured Seedream family offers). */
+  resolution: z.unknown().optional(),
+  /** Provider `byteplus` only: id of one of the admin's BytePlus models (`GET /models` → image_providers byteplus `models`). */
+  byteplus_model: z.unknown().optional(),
   /** 1–10 parallel jobs (Qoder: 1 image each, Folax: 2 each); when present the response is a batch instead of a single job. */
   n: z.unknown().optional(),
   /** true or {vary, keep}: every image gets its own variation of the prompt. */
@@ -127,6 +132,8 @@ export function mediaJobRoutes(ctx: AppContext) {
       enhance: b.enhance,
       inputFileIds: b.input_file_ids,
       provider: b.provider,
+      resolution: b.resolution,
+      byteplusModel: b.byteplus_model,
       variations: b.variations,
       userPrompt: b.user_prompt,
       callbackUrl: b.callback_url,
@@ -296,6 +303,26 @@ async function* jobEvents(ctx: AppContext, id: string, userId: string, signal: A
   }
 }
 
+/** BytePlus Seedream (explicit choice only): the admin's enabled models with resolutions, real output pixels and price. */
+function byteplusProvider(ctx: AppContext) {
+  const models = ctx.byteplus.usableModels().map((m) => ({
+    id: m.id,
+    label: m.label,
+    family: m.family,
+    family_label: m.spec.label,
+    resolutions: m.spec.resolutions,
+    default_resolution: m.spec.defaultResolution,
+    max_edit_inputs: Math.min(3, m.spec.maxRefs),
+    output_sizes: Object.fromEntries(m.spec.resolutions.map((r) => [r, Object.fromEntries(IMAGE_SIZES.map((s) => [s, seedreamOutputSize(m.family, r, s)]))])),
+    price_per_image_usd: m.spec.pricePerImage,
+  }));
+  const def = ctx.byteplus.defaultModel();
+  const top = models.find((m) => m.id === def?.id);
+  if (!top) return { id: 'byteplus', available: false, edits: false, images_per_call: 1, max_n: MAX_IMAGE_BATCH, models: [], default_model: null };
+  const { id: _id, ...defaults } = top;
+  return { id: 'byteplus', available: true, edits: true, images_per_call: 1, max_n: MAX_IMAGE_BATCH, sizes: IMAGE_SIZES, default_model: top.id, models, ...defaults };
+}
+
 /** `image_providers` and `video_providers` sections of GET /models. */
 export function imageProviders(ctx: AppContext) {
   return {
@@ -312,6 +339,7 @@ export function imageProviders(ctx: AppContext) {
         ratios: FOLAX_RATIOS,
         prompt_max: FOLAX_PROMPT_MAX,
       },
+      byteplusProvider(ctx),
     ],
     default_image_provider: ctx.config.IMAGE_PROVIDER_DEFAULT,
     video_providers: [

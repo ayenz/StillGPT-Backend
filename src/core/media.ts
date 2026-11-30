@@ -8,6 +8,8 @@ import { AppError, badRequest, notFound, toAppError } from '../errors.js';
 import { newId } from '../ids.js';
 import type { Logger } from '../log.js';
 import { type FaceBox, type FaceSwapClient, PATCH_MISALIGNED, type PasteAlignment, type SwapperOptions } from '../providers/faceswap.js';
+import type { BytePlusService } from './byteplus.js';
+import { BYTEPLUS_RESOLUTIONS, type BytePlusResolution, seedreamOutputSize } from '../providers/byteplus.js';
 import { FOLAX_PROMPT_MAX, type FolaxClient, type FolaxEditMode, type FolaxVideoJob, folaxError, toFolaxRatio } from '../providers/folax.js';
 import { UPSCALE_MAX_PIXELS, UPSCALE_MODES, UPSCALE_SCALES, type UpscaleBackend, type UpscaleClient, type UpscaleMode, type UpscaleScale } from '../providers/upscale.js';
 import type { QoderClient } from '../qoder/client.js';
@@ -104,8 +106,12 @@ export interface ImageRequest {
   enhance?: boolean;
   /** Our file ids of input images (edit / compose; max 3). */
   inputFileIds?: string[];
-  /** Image generator; default from config IMAGE_PROVIDER_DEFAULT. */
-  provider?: ImageProvider;
+  /** Image generator; default from config IMAGE_PROVIDER_DEFAULT. `byteplus` (Seedream) only when asked for explicitly. */
+  provider?: ImageProvider | 'byteplus';
+  /** Provider `byteplus` only: output resolution (default: the model's Seedream family default). */
+  resolution?: BytePlusResolution;
+  /** Provider `byteplus` only: our id of an admin-configured model (default: the admin's default model). */
+  byteplusModel?: string;
   /**
    * Give each image its own variation of the (enhanced) prompt: outfit, colours, background… change while the
    * subject stays. `true` uses the default axes. Input images count as references to move away from.
@@ -443,6 +449,10 @@ export interface MediaServiceDeps {
   variator?: PromptVariator;
   /** null when Folax is not configured. */
   folax: FolaxClient | null;
+  /** BytePlus Seedream (explicit provider `byteplus` only); absent = not available. */
+  byteplus?: BytePlusService | null;
+  /** BytePlus calls in flight at once (FIFO). Default 4. */
+  byteplusConcurrency?: number;
   /** The faceswap sidecar; null when FACESWAP_URL is unset (engines `swapper`/`qoder_crop` unavailable). */
   faceswap?: FaceSwapClient | null;
   /** Face swap settings (engine default, prompts, swapper options). Needed for face swaps. */
@@ -478,7 +488,7 @@ const DRAINING = /instance is draining|"type":"draining"|HTTP 423/i;
 const GENERATOR_TOOLS = new Set(['ImageGen', 'VideoGen']);
 
 /** Typical wall-clock durations, used only to estimate progress. */
-const EXPECTED_MS = { head_swap: 150_000, image: 30_000, video: 210_000, folax: 12_000, folax_edit: 18_000, folax_video: 150_000, faceswap: 15_000, upscale: 60_000 } as const;
+const EXPECTED_MS = { head_swap: 150_000, image: 30_000, video: 210_000, folax: 12_000, folax_edit: 18_000, folax_video: 150_000, byteplus: 25_000, byteplus_large: 60_000, faceswap: 15_000, upscale: 60_000 } as const;
 /** A Folax video is given up after this long (the adapter's own job timeout is 15 min). */
 const FOLAX_VIDEO_MAX_MS = 20 * 60_000;
 /** Consecutive failed status polls (adapter unreachable, upstream hiccups) before a Folax video job fails. */
@@ -512,7 +522,9 @@ const imageSchema = z.object({
   size: z.enum(IMAGE_SIZES).optional(),
   enhance: z.boolean().default(false),
   inputFileIds: fileIds(3, 'input images').default([]),
-  provider: z.enum(['auto', 'qoder', 'folax']).optional(),
+  provider: z.enum(['auto', 'qoder', 'folax', 'byteplus']).optional(),
+  resolution: z.enum(BYTEPLUS_RESOLUTIONS).optional(),
+  byteplusModel: z.string().trim().min(1).max(120).optional(),
   variations: z
     .union([z.boolean(), z.object({ vary: z.array(z.enum(VARIATION_AXES)).min(1).optional(), keep: z.array(z.enum(VARIATION_AXES)).optional() }).strict()])
     .optional(),
@@ -597,10 +609,12 @@ export class MediaService {
   private stopped = false;
   /** Slots for head swap candidate turns (acquired per turn, never while holding another, so jobs cannot deadlock). */
   private readonly headSlots: Semaphore;
+  private readonly byteplusSlots: Semaphore;
 
   constructor(private readonly d: MediaServiceDeps) {
     this.pollMs = d.pollIntervalMs ?? 5000;
     this.headSlots = new Semaphore(Math.max(1, d.headSwapConcurrency ?? 6));
+    this.byteplusSlots = new Semaphore(Math.max(1, d.byteplusConcurrency ?? 4));
   }
 
   /** Synchronous image generation (~30 s). Resolves when the job finished (completed or failed). */
@@ -1000,6 +1014,9 @@ export class MediaService {
     const v: ValidImage = validate(imageSchema, req);
     await this.d.usage.assertWithinLimit(v.userId);
     await this.loadInputs(v.userId, v.inputFileIds);
+    if (v.provider === 'byteplus') return this.prepareBytePlusImage(v);
+    if (v.resolution) throw badRequest('resolution only applies to provider byteplus', 'validation_error', { param: 'resolution' });
+    if (v.byteplusModel) throw badRequest('byteplus_model only applies to provider byteplus', 'validation_error', { param: 'byteplus_model' });
     const provider = v.provider ?? this.d.defaultImageProvider;
     const providerUsed = this.imageProviderFor(v.provider, provider, v.inputFileIds.length);
     const folaxEdit = providerUsed === 'folax' && v.inputFileIds.length > 0;
@@ -1025,10 +1042,48 @@ export class MediaService {
   }
 
   /**
+   * BytePlus Seedream: chosen explicitly only, never by `auto` and never a fallback (it is billed per image by BytePlus;
+   * usage is recorded but costs the user no credits). Our `size` picks the aspect ratio; the Seedream family's pixel
+   * table at `resolution` gives the real output size.
+   */
+  private async prepareBytePlusImage(v: ValidImage): Promise<{ v: ValidImage; request: Record<string, unknown> }> {
+    if (!this.d.byteplus) throw badRequest('The byteplus image provider is not configured', 'provider_unavailable', { param: 'provider' });
+    const m = this.d.byteplus.resolve(v.byteplusModel);
+    const resolution = v.resolution ?? m.spec.defaultResolution;
+    if (!m.spec.resolutions.includes(resolution))
+      throw badRequest(`${m.label} supports resolutions ${m.spec.resolutions.join(', ')}`, 'validation_error', { param: 'resolution' });
+    if (v.inputFileIds.length > m.spec.maxRefs)
+      throw badRequest(`${m.label} takes at most ${m.spec.maxRefs} input images`, 'validation_error', { param: 'input_file_ids' });
+    const e = v.enhance ? await this.d.enhancer.enhance({ userId: v.userId, prompt: v.prompt, kind: 'image', inputFileIds: v.inputFileIds }) : null;
+    const size = v.size ?? e?.size ?? '1024x1024';
+    const request = {
+      prompt: e?.prompt ?? v.prompt,
+      ...(e ? { original_prompt: v.prompt, enhanced: e.enhanced } : {}),
+      ...(v.userPrompt ? { user_prompt: v.userPrompt } : {}),
+      size,
+      enhance: v.enhance,
+      input_file_ids: v.inputFileIds,
+      provider: 'byteplus',
+      provider_used: 'byteplus',
+      byteplus: {
+        model_id: m.id,
+        label: m.label,
+        family: m.family,
+        family_label: m.spec.label,
+        resolution,
+        output_size: seedreamOutputSize(m.family, resolution, size),
+        ...(m.spec.pricePerImage[resolution] !== undefined ? { price_usd: m.spec.pricePerImage[resolution] } : {}),
+      },
+      ...v.extra,
+    };
+    return { v, request };
+  }
+
+  /**
    * Folax does text-to-image under `auto`/`folax`; it edits (one input image → one result, weekly quota) only when asked
    * for explicitly. Edits under `auto` go to Qoder ImageGen.
    */
-  private imageProviderFor(explicit: ImageProvider | undefined, provider: ImageProvider, inputs: number): 'qoder' | 'folax' {
+  private imageProviderFor(explicit: ValidImage['provider'], provider: ImageProvider, inputs: number): 'qoder' | 'folax' {
     if (explicit === 'folax' && !this.d.folax) throw badRequest('The folax image provider is not configured', 'provider_unavailable', { param: 'provider' });
     if (explicit === 'folax' && inputs > 1)
       throw badRequest('provider folax edits exactly one input image; use qoder (or auto) to combine images', 'validation_error', { param: 'input_file_ids' });
@@ -1092,6 +1147,8 @@ export class MediaService {
       this.publishProgress(job.id, 'in_progress', 0);
       stopProgress = this.trackProgress(job, started);
       if (upscaleOf(job)) return await this.finish(job.id, await this.runUpscale(job));
+      // BytePlus never falls back: the user picked it
+      if (usesBytePlus(job)) return await this.finish(job.id, await this.runBytePlus(job));
       // Qoder already failed this job before a restart: continue on the fallback it was switched to
       const switched = qoderFallbackOf(job);
       if (switched) return await this.finish(job.id, await this.runQoderFallback(job, switched, null));
@@ -1189,6 +1246,37 @@ export class MediaService {
       attempts[code] = attempt + 1;
       this.d.log.warn(code === 'upstream_draining' ? 'media.draining_retry' : 'media.queue_full_retry', { jobId, attempt: attempt + 1, waitMs: delays[attempt] });
       await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
+
+  /**
+   * One Seedream image. BytePlus bills every call it answers, so a call is made at most once per job: `byteplus.sent_at`
+   * is stored before sending, and a job resumed after a restart with it set fails instead of paying again.
+   * Usage is recorded (model `byteplus:<family>@<resolution>`) without charging the user's credits.
+   */
+  private async runBytePlus(job: MediaJob): Promise<Outcome> {
+    const bp = this.d.byteplus;
+    const info = job.request.byteplus as { model_id?: string; family: string; resolution: BytePlusResolution; output_size: string | null; sent_at?: string };
+    // a model disabled after the job was queued still runs; one deleted since cannot
+    const model = info.model_id ? bp?.find(info.model_id) : bp?.defaultModel();
+    if (!bp?.configured || !model) throw new AppError(503, 'provider_unavailable', 'The BytePlus model of this job is no longer configured');
+    if (info.sent_at) return { fileIds: [], credits: 0, error: { code: 'byteplus_interrupted', message: 'The server restarted while BytePlus was generating; not retried to avoid paying twice' } };
+    const inputs = await this.loadInputs(job.userId, inputIds(job));
+    const images = await Promise.all(inputs.map(async (i) => `data:${i.file.mimeType};base64,${(await this.d.store.read(i.file)).toString('base64')}`));
+    const release = await this.byteplusSlots.acquire();
+    try {
+      if (this.stopped) throw new ServerStopping();
+      const patch = { byteplus: { ...info, sent_at: new Date().toISOString() } };
+      await this.d.db
+        .update(mediaJobs)
+        .set({ request: sql`${mediaJobs.request} || ${JSON.stringify(patch)}::jsonb` })
+        .where(eq(mediaJobs.id, job.id));
+      const r = await bp.client.generate({ model: model.model, prompt: String(job.request.prompt), size: info.output_size ?? '2K', images });
+      const file = await this.d.store.save({ userId: job.userId, kind: 'artifact', filename: r.filename, mimeType: r.mimeType, bytes: r.bytes, jobId: job.id });
+      await this.d.usage.record({ userId: job.userId, kind: 'image', model: `byteplus:${info.family}@${info.resolution}`, jobId: job.id, credits: { model: 0, sandbox: 0, total: 0 }, free: true });
+      return { fileIds: [file.id], credits: 0, error: null };
+    } finally {
+      release();
     }
   }
 
@@ -1823,7 +1911,7 @@ export class MediaService {
   /** Time-based progress estimate (upstream reports none), capped at 95 until the job is done. */
   private trackProgress(job: MediaJob, startedAt: Date): () => void {
     const edit = folaxEditOf(job);
-    const base = faceSwapEngineOf(job) === 'head_swap' ? EXPECTED_MS.head_swap : edit ? EXPECTED_MS.folax_edit : usesFolaxVideo(job) ? EXPECTED_MS.folax_video : usesFolax(job) ? EXPECTED_MS.folax : faceSwapEngineOf(job) === 'swapper' ? EXPECTED_MS.faceswap : upscaleOf(job) ? EXPECTED_MS.upscale : EXPECTED_MS[job.kind];
+    const base = faceSwapEngineOf(job) === 'head_swap' ? EXPECTED_MS.head_swap : edit ? EXPECTED_MS.folax_edit : usesBytePlus(job) ? (['3K', '4K'].includes(String((job.request.byteplus as { resolution?: unknown } | undefined)?.resolution)) ? EXPECTED_MS.byteplus_large : EXPECTED_MS.byteplus) : usesFolaxVideo(job) ? EXPECTED_MS.folax_video : usesFolax(job) ? EXPECTED_MS.folax : faceSwapEngineOf(job) === 'swapper' ? EXPECTED_MS.faceswap : upscaleOf(job) ? EXPECTED_MS.upscale : EXPECTED_MS[job.kind];
     const expected = base * (job.kind === 'video' && !usesFolaxVideo(job) ? Math.max(1, Number(job.request.seconds) / 5) ** 0.5 : 1);
     let last = 0;
     const timer = setInterval(() => {
@@ -2200,6 +2288,7 @@ function faceFileIdOf(job: MediaJob): string {
 const baseName = (filename: string) => filename.replace(/\.[^.]+$/, '').slice(0, 80) || 'image';
 const extOf = (mime: string) => (mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg');
 
+const usesBytePlus = (job: MediaJob) => job.kind === 'image' && job.request.provider_used === 'byteplus';
 const usesFolax = (job: MediaJob) => job.kind === 'image' && job.request.provider_used === 'folax';
 
 /** Where an image job went after Qoder failed it (`request.qoder_fallback`). */

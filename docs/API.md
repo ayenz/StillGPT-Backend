@@ -205,7 +205,11 @@ Returns the same usage object as `/me` (this calendar month, UTC).
   "image_providers": [
     { "id": "qoder", "available": true, "edits": true, "images_per_call": 1, "max_n": 10, "sizes": ["1024x1024", "…"] },
     { "id": "folax", "available": true, "edits": true, "max_edit_inputs": 1, "images_per_call": 2, "max_n": 10,
-      "ratios": ["1:1", "4:3", "3:4", "16:9", "9:16"], "prompt_max": 1500 }
+      "ratios": ["1:1", "4:3", "3:4", "16:9", "9:16"], "prompt_max": 1500 },
+    { "id": "byteplus", "available": true, "edits": true, "max_edit_inputs": 3, "images_per_call": 1, "max_n": 10,
+      "sizes": ["1024x1024", "…"], "label": "Seedream 4.5", "family": "seedream-4-5", "resolutions": ["2K", "4K"],
+      "default_resolution": "2K", "output_sizes": { "2K": { "1792x1024": "2848x1600", "…": "…" }, "4K": { "…": "…" } },
+      "price_per_image_usd": { "2K": 0.02, "4K": 0.04 } }
   ],
   "default_image_provider": "auto",
   "video_providers": [
@@ -725,7 +729,9 @@ For several different images at once, send `variations` on `POST /images` instea
 | `size` | enum | `1024x1024` | `1024x1024`, `1536x1024`, `1024x1536`, `768x1024`, `1024x768`, `1024x1280`, `1280x1024`, `1024x1792`, `1792x1024`, `2560x1080` |
 | `enhance` | bool | `false` | run the prompt enhancer first (as `POST /prompts/enhance`). Its prompt is used, and its size too when `size` was not given |
 | `input_file_ids` | string[] | `[]` | up to 3 uploaded images to edit or combine. Qoder, unless `provider: "folax"`, which edits exactly 1 image (see "Folax edits") |
-| `provider` | `auto` \| `qoder` \| `folax` | server default (`IMAGE_PROVIDER_DEFAULT`, `auto`) | image generator, see below |
+| `provider` | `auto` \| `qoder` \| `folax` \| `byteplus` | server default (`IMAGE_PROVIDER_DEFAULT`, `auto`) | image generator, see below |
+| `resolution` | `1K` \| `1.5K` \| `2K` \| `3K` \| `4K` | the model's default | `provider: "byteplus"` only; one of the model's `resolutions` |
+| `byteplus_model` | string | admin's default | `provider: "byteplus"` only; one of `models[].id` of the byteplus entry in `GET /models` |
 | `n` | int 1–10 | – | how many images of this prompt to make in parallel. **When present, the response is a batch** (see below), not a job |
 | `user_prompt` | string | – | with `variations`: what the user typed when `prompt` was already enhanced client-side (✨ then Generate). The variator keeps the details from this text. Default: `prompt`. Stored as `request.user_prompt` |
 | `variations` | `true` \| `{vary?, keep?}` | – | with `n` > 1: image 0 uses the prompt as written, images 1..n-1 get their own variation (see below). With `n` 1 or no `n`: just the prompt as written |
@@ -784,6 +790,7 @@ Response (`200` when synchronous, `202` with `async: true`):
 | provider | speed | outputs per job | sizes | edits | credits |
 |---|---|---|---|---|---|
 | `qoder` | ~30 s | 1 | all 10 sizes | yes | ~0.06 |
+| `byteplus` | ~20–60 s | 1 | ratio of `size` at `resolution`, from Seedream's pixel table (e.g. `1792x1024` at 2K → `2848x1600`) | yes, up to 3 input images | 0 (usage recorded) |
 | `folax` | ~10 s | 2 | mapped to the nearest of `1:1`, `4:3`, `3:4`, `16:9`, `9:16` (e.g. `1792x1024` → `16:9`, `1024x1280` → `3:4`) | only with explicit `provider: "folax"`, 1 input image (see below) | 0 |
 
 - `auto` uses Folax for text-to-image when the server has it configured, and Qoder otherwise. If Folax fails, the job
@@ -795,6 +802,35 @@ Response (`200` when synchronous, `202` with `async: true`):
 - Folax runs up to 8 requests at once (server setting `FOLAX_CONCURRENCY`); further requests wait in line.
 - The job's `request` records the choice: `provider` (what was asked or defaulted), `provider_used` (what generated
   the outputs) and, after a fallback, `fallback_reason` (e.g. `folax_auth_invalid`).
+
+#### BytePlus (Seedream)
+BytePlus ModelArk Seedream, configured in **Admin → BytePlus** (see "BytePlus admin" below): API key, region and a list of
+models. A model is an official model id from the account's catalog or a custom inference endpoint (`ep-…`); the admin
+assigns each one a Seedream family, which decides resolutions, pixel sizes and the reference limit.
+It is used **only** with an explicit `provider: "byteplus"`: `auto` never picks it and nothing falls back to or from it.
+BytePlus bills each image; StillGPT records a usage event (`model: "byteplus:<family>@<resolution>"`, 0 credits).
+- `GET /models` lists it with `models` (each: `id`, `label`, `family`, `family_label`, `resolutions`, `default_resolution`,
+  `max_edit_inputs`, `output_sizes[resolution][size]` = the real output pixels, `price_per_image_usd` (indicative, keys may
+  be missing)) and `default_model`; the default model's fields are repeated at the top level. Endpoint ids are never shown.
+  `available: false` when switched off, without a key or without an enabled model; `provider: "byteplus"` is then
+  `400 provider_unavailable`.
+- `byteplus_model` (optional) picks one of `models[].id` (default `default_model`; unknown/disabled → `400 model_not_found`);
+  `resolution` must be one of that model's `resolutions`. Both are `400 validation_error` with any other provider.
+- `request.byteplus` = `{model_id, label, family, family_label, resolution, output_size, price_usd?, sent_at}`.
+- Errors: `content_rejected` (BytePlus content filter), `provider_busy`, `provider_unavailable`, `invalid_image`,
+  `byteplus_timeout`, `byteplus_failed`, and `byteplus_interrupted` (the server restarted after the call was sent; it is
+  not repeated, so it is never paid twice).
+
+#### BytePlus admin
+Admin only. The key is never returned (`key_hint` only).
+- `GET /admin/byteplus` → `{configured, source: db|env|null, key_hint, enabled, base_url, regions[], families[], models[],
+  default_model, catalog: {fetched_at, models: [{id, name, version, status, family|null}]}, status: {ok, checked_at, error}}`.
+- `PUT /admin/byteplus` with any of `api_key` (checked against BytePlus first: `400 byteplus_key_invalid`), `base_url`,
+  `enabled`, `models` (the full list: `{id?, model, label, family, source: catalog|custom, enabled}`; a new custom model
+  gets `bpm_…`, a catalog model its model id), `default_model` (an id in the list, or null).
+- `DELETE /admin/byteplus/key`: forget the admin key (BYTEPLUS_API_KEY applies again, if set).
+- `POST /admin/byteplus/catalog/refresh`: fetch the account's image generation models (ModelArk `GET /models`, free) and
+  detect each one's family (`null` for a Seedream version this server does not know yet: pick a family when adding it).
 
 #### Folax edits
 Folax can edit one image with a prompt. It is always explicit and never falls back to Qoder.

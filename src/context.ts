@@ -38,6 +38,7 @@ import { FaceSwapClient } from './providers/faceswap.js';
 import { UpscaleClient } from './providers/upscale.js';
 import { AppError } from './errors.js';
 import { FolaxClient } from './providers/folax.js';
+import { BytePlusService } from './core/byteplus.js';
 import { QoderClient } from './qoder/client.js';
 import { patTokenProvider, serviceAccountTokenProvider } from './qoder/tokens.js';
 
@@ -74,6 +75,8 @@ export interface AppContext {
   titler: ConversationTitler | null;
   /** null when FOLAX_URL/FOLAX_API_KEY are unset. */
   folax: FolaxClient | null;
+  /** BytePlus Seedream images: admin settings (`kv`), model list and client. Always present; `available` says whether it can run. */
+  byteplus: BytePlusService;
   /** Gemini (Google AI Studio): settings (admin, `kv`), client and helper provider order. Always present; `configured` says whether a key exists. */
   gemini: GeminiService;
   webhooks: WebhookService;
@@ -175,6 +178,15 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
         })
       : null;
   models.folaxEnabled = !!folax;
+  const byteplus = new BytePlusService({
+    db,
+    log: log.child({ mod: 'byteplus' }),
+    envKey: config.BYTEPLUS_API_KEY ?? null,
+    envBaseUrl: config.BYTEPLUS_BASE_URL,
+    envModel: config.BYTEPLUS_IMAGE_MODEL ? { model: config.BYTEPLUS_IMAGE_MODEL, family: config.BYTEPLUS_IMAGE_FAMILY } : null,
+    fetchImpl: o.fetchImpl,
+  });
+  await byteplus.load();
   const gemini = new GeminiService({ db, log: log.child({ mod: 'gemini' }), envKey: config.GEMINI_API_KEY ?? null, baseUrl: config.GEMINI_BASE_URL, fetchImpl: o.fetchImpl });
   await gemini.load();
   models.gemini = gemini;
@@ -238,6 +250,8 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
     enhancer,
     variator,
     folax,
+    byteplus,
+    byteplusConcurrency: config.BYTEPLUS_CONCURRENCY,
     faceswap,
     faceSwapSettings,
     references,
@@ -321,6 +335,7 @@ export async function createContext(config: Config, o: ContextOverrides = {}): P
     variator,
     titler,
     folax,
+    byteplus,
     gemini,
     webhooks,
     push,
